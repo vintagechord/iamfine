@@ -1,5 +1,19 @@
+export type VisitKind = 'clinic' | 'test' | 'treatment' | 'pharmacy' | 'other';
+
+export const VISIT_KINDS: ReadonlyArray<{ value: VisitKind; label: string }> = [
+    { value: 'clinic', label: '진료' },
+    { value: 'test', label: '검사' },
+    { value: 'treatment', label: '치료·주사' },
+    { value: 'pharmacy', label: '약 받기' },
+    { value: 'other', label: '기타' },
+];
+
+export const PREPARATION_OPTIONS = ['금식', '검사 결과지', '먹는 약 목록', '신분증', '보호자와 함께'] as const;
+
 export type VisitScheduleItem = {
     id: string;
+    /** Absent on appointments saved before kinds existed. */
+    kind?: VisitKind;
     visitDate: string;
     visitTime: string;
     hospitalName: string;
@@ -62,6 +76,7 @@ export function areVisitScheduleListsSame(left: VisitScheduleItem[], right: Visi
         const compare = right[index];
         return (
             item.id === compare.id &&
+            item.kind === compare.kind &&
             item.visitDate === compare.visitDate &&
             item.visitTime === compare.visitTime &&
             item.hospitalName === compare.hospitalName &&
@@ -121,8 +136,11 @@ export function parseVisitScheduleListFromUnknown(raw: unknown) {
                 .replace(/[^a-z0-9-]/g, '-');
             const id = idRaw || `visit-legacy-${index}-${fallbackIdBase}`;
 
+            const kind = VISIT_KINDS.find((option) => option.value === candidate.kind)?.value;
+
             return {
                 id,
+                ...(kind ? { kind } : {}),
                 visitDate,
                 visitTime,
                 hospitalName,
@@ -219,7 +237,7 @@ function visitDayTimestamp(dateKey: string) {
     return Number.isFinite(timestamp) && new Date(timestamp).toISOString().slice(0, 10) === dateKey ? timestamp : null;
 }
 
-function koreaDateKey(now: Date) {
+export function koreaDateKey(now = new Date()) {
     const parts = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Seoul', year: 'numeric', month: '2-digit', day: '2-digit' }).formatToParts(now);
     const value = (type: string) => parts.find((part) => part.type === type)?.value ?? '';
     return `${value('year')}-${value('month')}-${value('day')}`;
@@ -244,4 +262,85 @@ export function getUpcomingVisit(items: readonly VisitScheduleItem[], now = new 
     });
     candidates.sort((a, b) => a.timestamp - b.timestamp || a.item.id.localeCompare(b.item.id));
     return candidates[0]?.item ?? null;
+}
+
+/** Older appointments only have a free-text note, so read the kind from it. */
+export function getVisitKind(item: Pick<VisitScheduleItem, 'kind' | 'treatmentNote'>): VisitKind {
+    if (item.kind) return item.kind;
+    if (/검사|촬영|채혈|초음파|내시경|엑스레이|CT|MRI|PET/i.test(item.treatmentNote)) return 'test';
+    if (/항암|주사|방사선|수술|치료/.test(item.treatmentNote)) return 'treatment';
+    if (/약국|약\s*(?:받|타)|처방/.test(item.treatmentNote)) return 'pharmacy';
+    return 'clinic';
+}
+
+export function getVisitTitle(item: Pick<VisitScheduleItem, 'kind' | 'treatmentNote'>) {
+    return item.treatmentNote || VISIT_KINDS.find((option) => option.value === getVisitKind(item))!.label;
+}
+
+/** An appointment stays upcoming for the whole visit day, even after its hour. */
+export function splitVisits(items: readonly VisitScheduleItem[], todayKey: string) {
+    const sorted = normalizeVisitScheduleList([...items]);
+    return {
+        upcoming: sorted.filter((item) => item.visitDate >= todayKey),
+        past: sorted.filter((item) => item.visitDate < todayKey).reverse(),
+    };
+}
+
+export function formatVisitCountdown(rawDate: string, now = new Date()) {
+    const target = visitDayTimestamp(rawDate);
+    const today = visitDayTimestamp(koreaDateKey(now));
+    if (target === null || today === null) return '';
+    const days = Math.round((target - today) / 86400000);
+    if (days === 0) return '오늘이에요';
+    if (days === 1) return '내일이에요';
+    return days > 0 ? `${days}일 남았어요` : `${Math.abs(days)}일 지났어요`;
+}
+
+/** Quick date choices; a month later on the 31st stays inside the shorter month. */
+export function shiftDateKey(dateKey: string, shift: { days?: number; months?: number }) {
+    const timestamp = visitDayTimestamp(dateKey);
+    if (timestamp === null) return dateKey;
+    const date = new Date(timestamp);
+    if (shift.months) {
+        const day = date.getUTCDate();
+        date.setUTCDate(1);
+        date.setUTCMonth(date.getUTCMonth() + shift.months);
+        const lastDay = new Date(Date.UTC(date.getUTCFullYear(), date.getUTCMonth() + 1, 0)).getUTCDate();
+        date.setUTCDate(Math.min(day, lastDay));
+    }
+    date.setUTCDate(date.getUTCDate() + (shift.days ?? 0));
+    return date.toISOString().slice(0, 10);
+}
+
+/** Weeks start on Sunday; null cells belong to the neighbouring months. */
+export function buildMonthGrid(monthKey: string): Array<string | null> {
+    const first = visitDayTimestamp(`${monthKey}-01`);
+    if (first === null) return [];
+    const date = new Date(first);
+    const count = new Date(Date.UTC(date.getUTCFullYear(), date.getUTCMonth() + 1, 0)).getUTCDate();
+    const cells: Array<string | null> = Array.from({ length: date.getUTCDay() }, () => null);
+    for (let day = 1; day <= count; day += 1) cells.push(`${monthKey}-${String(day).padStart(2, '0')}`);
+    while (cells.length % 7 !== 0) cells.push(null);
+    return cells;
+}
+
+export function dateLeafParts(rawDate: string) {
+    const timestamp = visitDayTimestamp(rawDate);
+    if (timestamp === null) return { month: '', day: rawDate, weekday: '' };
+    const date = new Date(timestamp);
+    return {
+        month: `${date.getUTCMonth() + 1}월`,
+        day: String(date.getUTCDate()),
+        weekday: `${['일', '월', '화', '수', '목', '금', '토'][date.getUTCDay()]}요일`,
+    };
+}
+
+export function hasPreparation(text: string, option: string) {
+    return text.split(',').some((part) => part.trim() === option);
+}
+
+/** Tapped options and typed words share one saved, comma-separated note. */
+export function togglePreparation(text: string, option: string) {
+    const parts = text.split(',').map((part) => part.trim()).filter(Boolean);
+    return (parts.includes(option) ? parts.filter((part) => part !== option) : [...parts, option]).join(', ');
 }

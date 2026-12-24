@@ -1,6 +1,6 @@
 import { strict as assert } from 'node:assert';
 import test from 'node:test';
-import { formatVisitScheduleDday, getUpcomingVisit, mergeVisitScheduleLists, parseVisitScheduleCache, parseVisitScheduleList, readIamfineVisitSchedules, resolveVisitSchedules, type VisitScheduleItem } from './visitSchedules.ts';
+import { buildMonthGrid, dateLeafParts, formatVisitCountdown, formatVisitScheduleDday, getVisitKind, getVisitTitle, hasPreparation, shiftDateKey, splitVisits, togglePreparation, getUpcomingVisit, mergeVisitScheduleLists, parseVisitScheduleCache, parseVisitScheduleList, readIamfineVisitSchedules, resolveVisitSchedules, type VisitScheduleItem } from './visitSchedules.ts';
 
 const visit = (id: string, visitDate: string, visitTime = ''): VisitScheduleItem => ({
     id, visitDate, visitTime, hospitalName: '검수 병원', treatmentNote: '정기 진료', preparationNote: '', createdAt: '2026-09-01T00:00:00Z',
@@ -62,4 +62,49 @@ test('offline session snapshots preserve confirmed device edits and deletions un
         assert.equal(unavailableCache, null);
         assert.deepEqual(resolveVisitSchedules(oldMetadata, unavailableCache, 'session'), [old]);
     }
+});
+
+test('a saved kind survives parsing while older appointments infer it for display only', () => {
+    const [saved] = parseVisitScheduleList(JSON.stringify([{ ...visit('kind', '2026-12-28', '10:00'), kind: 'test' }]));
+    assert.equal(saved.kind, 'test');
+    const [legacy] = parseVisitScheduleList(JSON.stringify([{ ...visit('old', '2026-12-28', '10:00'), kind: 'unknown' }]));
+    assert.equal('kind' in legacy, false);
+    assert.equal(getVisitKind({ treatmentNote: '복부 CT' }), 'test');
+    assert.equal(getVisitKind({ treatmentNote: '항암 주사' }), 'treatment');
+    assert.equal(getVisitKind({ treatmentNote: '정기 진료' }), 'clinic');
+    assert.equal(getVisitKind({ kind: 'pharmacy', treatmentNote: '검사' }), 'pharmacy');
+    assert.equal(getVisitTitle({ kind: 'pharmacy', treatmentNote: '' }), '약 받기');
+});
+
+test('today stays upcoming all day and past visits come newest first', () => {
+    const items = [visit('b', '2026-12-20'), visit('today', '2026-12-24', '08:00'), visit('a', '2026-12-01'), visit('next', '2027-01-08', '10:00')];
+    const { upcoming, past } = splitVisits(items, '2026-12-24');
+    assert.deepEqual(upcoming.map((item) => item.id), ['today', 'next']);
+    assert.deepEqual(past.map((item) => item.id), ['b', 'a']);
+    const now = new Date('2026-12-24T03:00:00Z');
+    assert.deepEqual(['2026-12-24', '2026-12-25', '2027-01-08', '2026-12-20', 'x'].map((date) => formatVisitCountdown(date, now)), ['오늘이에요', '내일이에요', '15일 남았어요', '4일 지났어요', '']);
+});
+
+test('quick dates and the month grid respect short months, leap years and weekdays', () => {
+    assert.equal(shiftDateKey('2026-12-24', { days: 8 }), '2027-01-01');
+    assert.equal(shiftDateKey('2027-01-31', { months: 1 }), '2027-02-28');
+    assert.equal(shiftDateKey('2027-11-30', { months: 3 }), '2028-02-29');
+    assert.equal(shiftDateKey('broken', { days: 1 }), 'broken');
+    const grid = buildMonthGrid('2027-01');
+    assert.equal(grid.length % 7, 0);
+    assert.equal(grid.indexOf('2027-01-01'), 5);
+    assert.equal(grid.filter(Boolean).length, 31);
+    assert.equal(buildMonthGrid('2028-02').filter(Boolean).length, 29);
+    assert.deepEqual(buildMonthGrid('2027-13'), []);
+    assert.deepEqual(dateLeafParts('2027-01-08'), { month: '1월', day: '8', weekday: '금요일' });
+});
+
+test('preparation taps keep typed notes and turn off cleanly', () => {
+    const typed = '물 500ml';
+    const on = togglePreparation(typed, '금식');
+    assert.equal(on, '물 500ml, 금식');
+    assert.equal(hasPreparation(on, '금식'), true);
+    assert.equal(hasPreparation('금식 아님', '금식'), false);
+    assert.equal(togglePreparation(on, '금식'), typed);
+    assert.equal(togglePreparation('금식', '금식'), '');
 });
