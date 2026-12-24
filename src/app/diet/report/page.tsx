@@ -23,6 +23,8 @@ import {
     type UserMedicationSchedule,
 } from '@/lib/dietEngine';
 import { parseAdditionalConditionsFromUnknown, type AdditionalCondition } from '@/lib/additionalConditions';
+import { describeCondition } from '@/lib/healthConcerns';
+import { hasMedicationCabinet } from '@/lib/medicationCabinet';
 import { applyFoodPersonalization, hasRenalDietRestrictions, parseFoodPersonalization, readFoodPersonalization } from '@/lib/personalization';
 import { getAuthSessionUser, hasSupabaseEnv, supabase } from '@/lib/supabaseClient';
 import { applyMealRecordGuidance, buildDietRecordContext } from '@/lib/dietRecordContext';
@@ -883,9 +885,10 @@ export default function DietReportPage() {
             Object.keys(metadata.dailyPreferences).length > 0
                 ? metadata.dailyPreferences
                 : store.dailyPreferences;
-        const resolvedMedications = metadata.medications.length > 0 ? metadata.medications : store.medications;
+        const cabinetSaved = hasMedicationCabinet(user.user_metadata);
+        const resolvedMedications = cabinetSaved || metadata.medications.length > 0 ? metadata.medications : store.medications;
         const resolvedMedicationSchedules =
-            metadata.medicationSchedules.length > 0 ? metadata.medicationSchedules : store.medicationSchedules;
+            cabinetSaved || metadata.medicationSchedules.length > 0 ? metadata.medicationSchedules : store.medicationSchedules;
 
         if (!localTreatmentMeta && resolvedTreatmentMeta) {
             localStorage.setItem(getTreatmentMetaKey(uid), JSON.stringify(resolvedTreatmentMeta));
@@ -971,7 +974,7 @@ export default function DietReportPage() {
                     <div className="min-w-0">
                         <h1>적용 근거 리포트</h1>
                         <p className="mt-1 text-sm text-gray-600 dark:text-gray-300">{DISCLAIMER_TEXT}</p>
-                        <p className="mt-1 text-xs text-gray-500 dark:text-gray-400">생성 시각: {nowIso}</p>
+                        <p className="mt-1 text-xs text-gray-500 dark:text-gray-400">만든 때: {new Date(nowIso).toLocaleString('ko-KR', { dateStyle: 'long', timeStyle: 'short' })}</p>
                     </div>
                     <Link
                         href="/diet"
@@ -993,7 +996,7 @@ export default function DietReportPage() {
                     <p>- 암 정보: {userDietContext.cancerType?.trim() || '미입력'}</p>
                     <p>
                         - 추가 질병: {additionalConditions.length > 0
-                            ? additionalConditions.map((item) => `${item.name}(${item.code})`).join(', ')
+                            ? additionalConditions.map(describeCondition).join(', ')
                             : '없음'}
                     </p>
                     <p>

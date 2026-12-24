@@ -2,7 +2,7 @@
 
 import Link from 'next/link';
 import { useRouter, useSearchParams } from 'next/navigation';
-import { ArrowRight, Check, ChevronLeft, ChevronRight, CircleHelp, ClipboardList, Leaf, Plus, Search } from 'lucide-react';
+import { ArrowRight, Check, ChevronLeft, ChevronRight, CircleHelp, ClipboardList, Leaf, Pill, Plus, Search } from 'lucide-react';
 import { FormEvent, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
     formatDateKey,
@@ -27,6 +27,8 @@ import {
 import { searchFoods, normalizeFoodQuery, type FoodSearchResult } from '@/lib/foodSearch';
 import { applyFoodPersonalization, describeFoodPersonalization, hasRenalDietRestrictions, matchesAvoidedIngredient, parseFoodPersonalization, readFoodPersonalization, type AvoidedIngredient } from '@/lib/personalization';
 import { parseAdditionalConditionsFromUnknown, type AdditionalCondition } from '@/lib/additionalConditions';
+import { describeCondition, detectHealthConcerns, HEALTH_CONCERNS, mealConcernHighlights } from '@/lib/healthConcerns';
+import { doseOrder, hasMedicationCabinet, isMedicationDueOn, lowSupplies, readMedicationCabinet, readScheduleDetails, type CabinetMedication } from '@/lib/medicationCabinet';
 import { getAuthSessionUser, hasSupabaseEnv, supabase, updateUserMetadataForSession } from '@/lib/supabaseClient';
 import { createSerialLogSaveQueue, isEditableMedicationDate, withMedicationTaken } from '@/lib/medicationLog';
 import { applyMealRecordGuidance, buildDietRecordContext } from '@/lib/dietRecordContext';
@@ -99,6 +101,10 @@ type MedicationSchedule = {
     name: string;
     category: string;
     timing: MedicationTiming;
+    /** Saved by the medicine screen, such as 자기 전 or 아침 식전. */
+    timingLabel?: string;
+    /** Weekly medicine is only due on this day (0 is Sunday). */
+    weekday?: number;
 };
 
 type DietStore = {
@@ -909,9 +915,10 @@ function parseMedicationSchedulesFromUnknown(raw: unknown) {
             name: item.name.trim(),
             category: item.category.trim(),
             timing: item.timing,
+            ...readScheduleDetails(item),
         }))
         .filter((item) => {
-            const key = `${item.timing}|${item.category.toLowerCase()}|${item.name.toLowerCase()}`;
+            const key = `${item.timing}|${'timingLabel' in item ? item.timingLabel : ''}|${item.category.toLowerCase()}|${item.name.toLowerCase()}`;
             if (seen.has(key)) {
                 return false;
             }
@@ -1134,6 +1141,7 @@ function parseStore(raw: string | null): DietStore {
                       name: item.name.trim(),
                       category: item.category.trim(),
                       timing: item.timing,
+                      ...readScheduleDetails(item),
                   }))
             : [];
         const parsedLogs =
@@ -1653,6 +1661,7 @@ export default function DietPage() {
     const [medications, setMedications] = useState<string[]>([]);
     const [medicationSchedules, setMedicationSchedules] = useState<MedicationSchedule[]>([]);
     const [additionalConditions, setAdditionalConditions] = useState<AdditionalCondition[]>([]);
+    const [medicationCabinet, setMedicationCabinet] = useState<CabinetMedication[]>([]);
     const [dailyPreferences, setDailyPreferences] = useState<Record<string, PreferenceType[]>>({});
     const [carryPreferences, setCarryPreferences] = useState<PreferenceType[]>([]);
     const [draftTodayPreferences, setDraftTodayPreferences] = useState<PreferenceType[]>([]);
@@ -1908,7 +1917,7 @@ export default function DietPage() {
         const additionalConditionText =
             additionalConditions.length === 0
                 ? '없음'
-                : Array.from(new Set(additionalConditions.map((item) => `${item.name}(${item.code})`))).join(', ');
+                : Array.from(new Set(additionalConditions.map(describeCondition))).join(', ');
 
         return [
             `기본 정보: ${ageText} / ${sexText} / ${heightText} / ${weightText} / ${ethnicityText}`,
@@ -2190,11 +2199,15 @@ export default function DietPage() {
             [...medicationSchedules].sort(
                 (a, b) =>
                     MEDICATION_TIMING_ORDER.indexOf(a.timing) - MEDICATION_TIMING_ORDER.indexOf(b.timing) ||
+                    doseOrder(a.timingLabel) - doseOrder(b.timingLabel) ||
                     a.category.localeCompare(b.category) ||
                     a.name.localeCompare(b.name)
             ),
         [medicationSchedules]
     );
+    const concernKeys = useMemo(() => detectHealthConcerns(additionalConditions), [additionalConditions]);
+    const selectedConcerns = HEALTH_CONCERNS.filter(({ key }) => concernKeys.has(key));
+    const lowMedicines = useMemo(() => lowSupplies(medicationCabinet, todayKey), [medicationCabinet, todayKey]);
     const medicationSchedulesByTiming = useMemo<Record<MedicationTiming, MedicationSchedule[]>>(
         () =>
             sortedMedicationSchedules.reduce<Record<MedicationTiming, MedicationSchedule[]>>(
@@ -2544,9 +2557,10 @@ export default function DietPage() {
             Object.keys(store.dailyPreferences).length > 0
                 ? store.dailyPreferences
                 : metadata.dailyPreferences;
-        const resolvedMedications = metadata.medications.length > 0 ? metadata.medications : store.medications;
+        const cabinetSaved = hasMedicationCabinet(user.user_metadata);
+        const resolvedMedications = cabinetSaved || metadata.medications.length > 0 ? metadata.medications : store.medications;
         const resolvedMedicationSchedules =
-            metadata.medicationSchedules.length > 0 ? metadata.medicationSchedules : store.medicationSchedules;
+            cabinetSaved || metadata.medicationSchedules.length > 0 ? metadata.medicationSchedules : store.medicationSchedules;
         const resolvedAdditionalConditions = metadata.additionalConditions;
         const syncPatch: Partial<{
             treatmentMeta: TreatmentMeta;
@@ -2556,10 +2570,10 @@ export default function DietPage() {
         if (!metadata.treatmentMeta && localTreatmentMeta) {
             syncPatch.treatmentMeta = localTreatmentMeta;
         }
-        if (metadata.medications.length === 0 && store.medications.length > 0) {
+        if (!cabinetSaved && metadata.medications.length === 0 && store.medications.length > 0) {
             syncPatch.medications = store.medications;
         }
-        if (metadata.medicationSchedules.length === 0 && store.medicationSchedules.length > 0) {
+        if (!cabinetSaved && metadata.medicationSchedules.length === 0 && store.medicationSchedules.length > 0) {
             syncPatch.medicationSchedules = store.medicationSchedules;
         }
         if (Object.keys(syncPatch).length > 0 || hasVolatileDietMetadata(user.user_metadata)) {
@@ -2596,6 +2610,7 @@ export default function DietPage() {
         setUserId(uid);
         setMedications(resolvedMedications);
         setMedicationSchedules(resolvedMedicationSchedules);
+        setMedicationCabinet(readMedicationCabinet(user.user_metadata));
         setAdditionalConditions(resolvedAdditionalConditions);
         setDailyPreferences(resolvedDailyPreferences);
         setCarryPreferences([]);
@@ -2630,6 +2645,8 @@ export default function DietPage() {
             setUserId(null);
             setLogs({});
             setMedicationSchedules([]);
+            setMedicationCabinet([]);
+            setAdditionalConditions([]);
             setPendingMedicationKeys([]);
             setMedicationFeedback({});
             setSaving(false);
@@ -2972,7 +2989,7 @@ export default function DietPage() {
             return;
         }
         if (!medicationId.trim() || medicationSchedules.filter((item) => item.id === medicationId).length !== 1) {
-            fail('복용 일정을 확인하지 못했어요. 내 정보에서 다시 확인해 주세요.');
+            fail('복용 일정을 확인하지 못했어요. 약 화면에서 다시 확인해 주세요.');
             return;
         }
         const key = `${dateKey}|${medicationId}`;
@@ -3000,19 +3017,20 @@ export default function DietPage() {
     const medicationItemsForDate = (dateKey: string, schedules: MedicationSchedule[]): MedicationChecklistItem[] => {
         const takenIds = new Set(logs[dateKey]?.medicationTakenIds ?? []);
         const savingDate = pendingMedicationKeys.some((key) => key.startsWith(`${dateKey}|`));
-        return schedules.map((item) => ({
+        return schedules.filter((item) => isMedicationDueOn(item, dateKey)).map((item) => ({
             id: item.id,
             name: item.name,
-            timingLabel: medicationTimingLabel(item.timing),
+            timingLabel: item.timingLabel ?? medicationTimingLabel(item.timing),
             taken: takenIds.has(item.id),
             scheduled: dateKey > todayKey,
             pending: pendingMedicationKeys.includes(`${dateKey}|${item.id}`),
             disabled: savingDate || !storeReady || loading || !userId || medicationSchedules.filter((schedule) => schedule.id === item.id).length !== 1,
         }));
     };
+    const selectedDateMedications = medicationItemsForDate(selectedDate, sortedMedicationSchedules);
     const medicationErrorForDate = (dateKey: string) => medicationFeedback[dateKey]?.error
         || (medicationSchedules.some((item) => medicationSchedules.filter((other) => other.id === item.id).length !== 1)
-            ? '중복된 복용 일정이 있어요. 내 정보에서 확인해 주세요.' : undefined);
+            ? '중복된 복용 일정이 있어요. 약 화면에서 확인해 주세요.' : undefined);
 
     const saveCurrentRecord = async () => {
         if (saving) return;
@@ -3141,7 +3159,17 @@ export default function DietPage() {
                         <button type="button" onClick={() => setTodayPlanOffset((prev) => Math.min(1, prev + 1))} disabled={todayPlanOffset >= 1} className="uiIconButton" aria-label="다음 날짜 식단 보기"><ChevronRight size={19} /></button>
                     </div>
                 </div>
-                <p className="recommendationPlanHint">메뉴는 참고하고, 먹은 음식대로 기록해요.</p>
+                <Link href="/profile" className="concernStrip">
+                    {selectedConcerns.length > 0 ? (
+                        <>
+                            <span className="concernChips">
+                                <span className="sr-only">식단에 반영한 건강 상태: </span>
+                                {selectedConcerns.map(({ key, shortLabel }) => <span key={key} className="concernChip"><Check size={16} strokeWidth={2.6} aria-hidden="true" />{shortLabel}</span>)}
+                            </span>
+                            <ChevronRight size={18} aria-hidden="true" /><span className="sr-only">바꾸기</span>
+                        </>
+                    ) : <><span>병원에서 들은 말을 식단에 넣어 보세요</span><ChevronRight size={18} aria-hidden="true" /></>}
+                </Link>
                 <RecommendedMeals
                     plan={viewedTodayPlan}
                     dateLabel={viewedTodayDateLabel}
@@ -3155,6 +3183,7 @@ export default function DietPage() {
                     onMedicationTakenChange={(id, taken) => { void changeMedicationTakenForDate(viewedTodayDateKey, id, taken); }}
                     medicationNotice={medicationFeedback[viewedTodayDateKey]?.notice}
                     medicationError={medicationErrorForDate(viewedTodayDateKey)}
+                    highlightsFor={(slot) => mealConcernHighlights(viewedTodayPlan[slot], concernKeys)}
                     renderPortions={renderRecommendedPortions}
                     renderNutrition={(slot) => <MealNutrition meal={viewedTodayPlan[slot]} portionsByFood={viewedPortions.status === 'ready' ? viewedPortions.meals[slot].gramsByFood : undefined} />}
                 />
@@ -3162,6 +3191,16 @@ export default function DietPage() {
             )}
                 {!openRecordView && <NextVisitSummary />}
             </div>
+            {!openRecordView && lowMedicines.length > 0 && (
+                <Link href="/medicine" className="lowMedicine">
+                    <Pill size={24} aria-hidden="true" />
+                    <span>
+                        <strong>{lowMedicines[0].item.name}{lowMedicines.length > 1 ? ` 외 ${lowMedicines.length - 1}개` : ''}</strong>
+                        {lowMedicines[0].supply.daysLeft > 0 ? `${lowMedicines[0].supply.daysLeft}일치 남았어요` : '다 떨어졌어요'}
+                    </span>
+                    <ChevronRight size={20} aria-hidden="true" />
+                </Link>
+            )}
             {!openRecordView && (
                 <details className="recommendationDisclosure">
                     <summary className="cursor-pointer py-4 text-sm font-semibold">식단 맞춤 설정</summary>
@@ -3787,12 +3826,12 @@ export default function DietPage() {
                     <details className="uiCard px-5 pb-4">
                         <summary className="cursor-pointer py-4 text-sm font-semibold">복용 약 체크</summary>
                         {sortedMedicationSchedules.length === 0 ? (
-                            <p className="mt-2 text-sm text-gray-600 dark:text-gray-300">
-                                등록된 복용 약이 없어요. 내 정보에서 먼저 등록해 주세요.
-                            </p>
+                            <Link href="/medicine" className="uiButton uiButton--secondary mt-2 w-full">드시는 약 넣기</Link>
+                        ) : selectedDateMedications.length === 0 ? (
+                            <p className="mt-2 text-base text-[var(--ui-muted)]">이날은 드실 약이 없어요.</p>
                         ) : (
                             <MedicationChecklist
-                                medications={medicationItemsForDate(selectedDate, sortedMedicationSchedules)}
+                                medications={selectedDateMedications}
                                 onTakenChange={(id, taken) => { void changeMedicationTakenForDate(selectedDate, id, taken); }}
                                 notice={medicationFeedback[selectedDate]?.notice}
                                 error={medicationErrorForDate(selectedDate)}

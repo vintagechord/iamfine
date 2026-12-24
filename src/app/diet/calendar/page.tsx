@@ -19,6 +19,7 @@ import {
     type UserMedicationSchedule,
 } from '@/lib/dietEngine';
 import { parseAdditionalConditionsFromUnknown, type AdditionalCondition } from '@/lib/additionalConditions';
+import { hasMedicationCabinet } from '@/lib/medicationCabinet';
 import { applyFoodPersonalization, hasRenalDietRestrictions, parseFoodPersonalization, readFoodPersonalization } from '@/lib/personalization';
 import { getAuthSessionUser, hasSupabaseEnv, supabase } from '@/lib/supabaseClient';
 import { buildDietRecordContext, applyMealRecordGuidance } from '@/lib/dietRecordContext';
@@ -780,9 +781,10 @@ export default function DietCalendarPage() {
                 ...parsed.logs,
                 ...serverLogs,
             };
-            const resolvedMedications = metadata.medications.length > 0 ? metadata.medications : parsed.medications;
+            const cabinetSaved = hasMedicationCabinet(user.user_metadata);
+            const resolvedMedications = cabinetSaved || metadata.medications.length > 0 ? metadata.medications : parsed.medications;
             const resolvedMedicationSchedules =
-                metadata.medicationSchedules.length > 0 ? metadata.medicationSchedules : parsed.medicationSchedules;
+                cabinetSaved || metadata.medicationSchedules.length > 0 ? metadata.medicationSchedules : parsed.medicationSchedules;
             const resolvedDailyPreferences =
                 Object.keys(metadata.dailyPreferences).length > 0
                     ? metadata.dailyPreferences

@@ -7,6 +7,7 @@ import { mealTypeLabel, type DayPlan, type MealSlot } from '@/lib/dietEngine';
 import MealNutrition from '@/components/MealNutrition';
 import MedicationChecklist, { MedicationProgress, type MedicationChecklistItem } from '@/components/MedicationChecklist';
 import MealIllustration from '@/components/MealIllustration';
+import type { ConcernHighlight } from '@/lib/healthConcerns';
 
 type RecommendedMealsProps = {
     plan: DayPlan;
@@ -17,6 +18,8 @@ type RecommendedMealsProps = {
     onMedicationTakenChange?: (id: string, taken: boolean) => void;
     medicationNotice?: string;
     medicationError?: string;
+    /** Dishes in this meal that match the selected health concerns. */
+    highlightsFor?: (slot: MealSlot) => ConcernHighlight[];
     renderPortions: (slot: MealSlot) => ReactNode;
     renderNutrition?: (slot: MealSlot) => ReactNode;
 };
@@ -32,7 +35,7 @@ function isOutsideDialog(dialog: HTMLDialogElement, clientX: number, clientY: nu
     return clientX < bounds.left || clientX > bounds.right || clientY < bounds.top || clientY > bounds.bottom;
 }
 
-export default function RecommendedMeals({ plan, dateLabel, recordDate, recordedSlots, medicationsBySlot, onMedicationTakenChange, medicationNotice, medicationError, renderPortions, renderNutrition }: RecommendedMealsProps) {
+export default function RecommendedMeals({ plan, dateLabel, recordDate, recordedSlots, medicationsBySlot, onMedicationTakenChange, medicationNotice, medicationError, highlightsFor, renderPortions, renderNutrition }: RecommendedMealsProps) {
     const [selectedSlot, setSelectedSlot] = useState<(typeof MEALS)[number]['slot']>('breakfast');
     const [isOpen, setIsOpen] = useState(false);
     const dialogRef = useRef<HTMLDialogElement>(null);
@@ -42,6 +45,7 @@ export default function RecommendedMeals({ plan, dateLabel, recordDate, recorded
     const titleId = useId();
     const meal = plan[selectedSlot];
     const medications = medicationsBySlot[selectedSlot] ?? [];
+    const highlights = highlightsFor?.(selectedSlot) ?? [];
     const recipeSteps = Array.from(new Set(meal.recipeSteps.map((step) => step.trim()).filter(Boolean)));
     const seenFoods = new Set([meal.main.trim()]);
     const menu = [
@@ -172,6 +176,13 @@ export default function RecommendedMeals({ plan, dateLabel, recordDate, recorded
                                         <dt>{label}</dt>
                                         <dd>{foods.join(' · ')}</dd>
                                     </div>
+                                ))}
+                            </dl>
+                        )}
+                        {highlights.length > 0 && (
+                            <dl className="mealHighlights" aria-label="건강 상태에 맞춘 음식">
+                                {highlights.map(({ key, label, foods }) => (
+                                    <div key={key}><dt>{label}</dt><dd>{foods.join(', ')}</dd></div>
                                 ))}
                             </dl>
                         )}
