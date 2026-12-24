@@ -1,7 +1,10 @@
 'use client';
 
 import Link from 'next/link';
-import { FormEvent, useCallback, useEffect, useMemo, useState } from 'react';
+import { ChevronRight } from 'lucide-react';
+import { FormEvent, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import HealthConcerns from '@/components/HealthConcerns';
+import { patchAccountMetadata } from '@/lib/accountMetadata';
 import {
     matchConditionByName,
     parseAdditionalConditionsFromUnknown,
@@ -9,6 +12,7 @@ import {
     type AdditionalCondition,
     type ConditionCatalogItem,
 } from '@/lib/additionalConditions';
+import { otherConditions, setHealthConcern, type HealthConcernKey } from '@/lib/healthConcerns';
 import { getAuthSessionUser, hasSupabaseEnv, supabase } from '@/lib/supabaseClient';
 import {
     AVOIDED_INGREDIENT_OPTIONS,
@@ -34,20 +38,6 @@ type TreatmentMeta = {
     cancerType: string;
     cancerStage: string;
     updatedAt: string;
-};
-
-type DietStoreSnapshot = {
-    medications?: string[];
-    medicationSchedules?: MedicationSchedule[];
-};
-
-type MedicationTiming = 'breakfast' | 'lunch' | 'dinner';
-
-type MedicationSchedule = {
-    id: string;
-    name: string;
-    category: string;
-    timing: MedicationTiming;
 };
 
 type StageType =
@@ -78,7 +68,7 @@ type TreatmentStageRow = {
     updated_at: string;
 };
 
-type ProfileTab = 'food' | 'health' | 'medication' | 'treatment' | 'additional_disease';
+type ProfileTab = 'concerns' | 'food' | 'health' | 'treatment';
 
 type Feedback = {
     type: 'success' | 'error';
@@ -90,21 +80,13 @@ type DiseaseSearchApiResponse = {
 };
 
 const TREATMENT_META_PREFIX = 'treatment-meta-v1';
-const DIET_STORE_PREFIX = 'diet-store-v2';
 const USER_METADATA_NAMESPACE = 'iamfine';
 const EMPTY_STAGE_LABEL = '미입력';
-const MEDICATION_TIMING_OPTIONS: Array<{ value: MedicationTiming; label: string }> = [
-    { value: 'breakfast', label: '아침 식후' },
-    { value: 'lunch', label: '점심 식후' },
-    { value: 'dinner', label: '저녁 식후' },
-];
-const MEDICATION_CATEGORY_OPTIONS = ['미분류', '항암/표적', '호르몬', '부작용 완화', '영양/기타'] as const;
 const PROFILE_TABS: Array<{ key: ProfileTab; label: string }> = [
+    { key: 'concerns', label: '건강 상태' },
     { key: 'food', label: '식사 맞춤' },
     { key: 'health', label: '기본 정보' },
-    { key: 'medication', label: '복용 약' },
     { key: 'treatment', label: '치료 정보' },
-    { key: 'additional_disease', label: '다른 질환' },
 ];
 const STAGE_TYPE_OPTIONS: StageType[] = [
     'diagnosis',
@@ -186,10 +168,6 @@ function getTreatmentMetaKey(userId: string) {
     return `${TREATMENT_META_PREFIX}:${userId}`;
 }
 
-function getDietStoreKey(userId: string) {
-    return `${DIET_STORE_PREFIX}:${userId}`;
-}
-
 function parseTreatmentMeta(raw: string | null): TreatmentMeta | null {
     if (!raw) {
         return null;
@@ -227,142 +205,11 @@ function parseTreatmentMetaFromUnknown(raw: unknown): TreatmentMeta | null {
     };
 }
 
-function parseStoredMedications(raw: string | null) {
-    if (!raw) {
-        return [];
-    }
-
-    try {
-        const parsed = JSON.parse(raw) as DietStoreSnapshot;
-        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-            return [];
-        }
-
-        return Array.isArray(parsed.medications)
-            ? parsed.medications
-                  .filter((item): item is string => typeof item === 'string')
-                  .map((item) => item.trim())
-                  .filter(Boolean)
-            : [];
-    } catch {
-        return [];
-    }
-}
-
-function parseMedicationNamesFromUnknown(raw: unknown) {
-    if (!Array.isArray(raw)) {
-        return [];
-    }
-
-    return raw
-        .filter((item): item is string => typeof item === 'string')
-        .map((item) => item.trim())
-        .filter(Boolean);
-}
-
-function mergeUniqueMedications(existing: string[], incoming: string[]) {
-    const unique = new Set<string>();
-
-    existing
-        .map((item) => item.trim())
-        .filter(Boolean)
-        .forEach((item) => unique.add(item));
-
-    incoming
-        .map((item) => item.trim())
-        .filter(Boolean)
-        .forEach((item) => unique.add(item));
-
-    return Array.from(unique);
-}
-
-function parseStoredMedicationSchedules(raw: string | null) {
-    if (!raw) {
-        return [];
-    }
-
-    try {
-        const parsed = JSON.parse(raw) as DietStoreSnapshot;
-        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-            return [];
-        }
-
-        if (!Array.isArray(parsed.medicationSchedules)) {
-            return [];
-        }
-
-        const isTiming = (value: string): value is MedicationTiming =>
-            value === 'breakfast' || value === 'lunch' || value === 'dinner';
-
-        return parsed.medicationSchedules
-            .filter((item): item is MedicationSchedule => {
-                if (!item || typeof item !== 'object') {
-                    return false;
-                }
-                if (typeof item.name !== 'string' || !item.name.trim()) {
-                    return false;
-                }
-                if (typeof item.category !== 'string' || !item.category.trim()) {
-                    return false;
-                }
-                if (typeof item.timing !== 'string' || !isTiming(item.timing)) {
-                    return false;
-                }
-                return true;
-            })
-            .map((item) => ({
-                id: typeof item.id === 'string' && item.id.trim() ? item.id : `med-${item.name}-${item.timing}`,
-                name: item.name.trim(),
-                category: item.category.trim(),
-                timing: item.timing,
-            }));
-    } catch {
-        return [];
-    }
-}
-
-function parseMedicationSchedulesFromUnknown(raw: unknown) {
-    if (!Array.isArray(raw)) {
-        return [];
-    }
-
-    const isTiming = (value: string): value is MedicationTiming =>
-        value === 'breakfast' || value === 'lunch' || value === 'dinner';
-
-    return raw
-        .filter((item): item is MedicationSchedule => {
-            if (!item || typeof item !== 'object') {
-                return false;
-            }
-
-            const candidate = item as Partial<MedicationSchedule>;
-            if (typeof candidate.name !== 'string' || !candidate.name.trim()) {
-                return false;
-            }
-            if (typeof candidate.category !== 'string' || !candidate.category.trim()) {
-                return false;
-            }
-            if (typeof candidate.timing !== 'string' || !isTiming(candidate.timing)) {
-                return false;
-            }
-
-            return true;
-        })
-        .map((item) => ({
-            id: typeof item.id === 'string' && item.id.trim() ? item.id : `med-${item.name}-${item.timing}`,
-            name: item.name.trim(),
-            category: item.category.trim(),
-            timing: item.timing,
-        }));
-}
-
 function readIamfineMetadata(raw: unknown) {
     if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
         return {
             root: {} as Record<string, unknown>,
             treatmentMeta: null as TreatmentMeta | null,
-            medications: [] as string[],
-            medicationSchedules: [] as MedicationSchedule[],
             additionalConditions: [] as AdditionalCondition[],
         };
     }
@@ -377,8 +224,6 @@ function readIamfineMetadata(raw: unknown) {
     return {
         root,
         treatmentMeta: parseTreatmentMetaFromUnknown(scoped.treatmentMeta),
-        medications: parseMedicationNamesFromUnknown(scoped.medications),
-        medicationSchedules: parseMedicationSchedulesFromUnknown(scoped.medicationSchedules),
         additionalConditions: parseAdditionalConditionsFromUnknown(scoped.additionalConditions),
     };
 }
@@ -387,9 +232,6 @@ function buildUpdatedUserMetadata(
     raw: unknown,
     patch: Partial<{
         treatmentMeta: TreatmentMeta;
-        medications: string[];
-        medicationSchedules: MedicationSchedule[];
-        additionalConditions: AdditionalCondition[];
         foodPersonalization: FoodPersonalization;
     }>
 ) {
@@ -409,43 +251,6 @@ function buildUpdatedUserMetadata(
     };
 }
 
-function medicationNamesFromSchedules(schedules: MedicationSchedule[]) {
-    return Array.from(new Set(schedules.map((item) => item.name.trim()).filter(Boolean)));
-}
-
-function addMedicationSchedule(
-    list: MedicationSchedule[],
-    medicationName: string,
-    medicationCategory: string,
-    medicationTiming: MedicationTiming
-) {
-    const normalizedName = medicationName.trim();
-    const normalizedCategory = medicationCategory.trim() || '미분류';
-    if (!normalizedName) {
-        return list;
-    }
-
-    const duplicated = list.some(
-        (item) =>
-            item.name.toLowerCase() === normalizedName.toLowerCase() &&
-            item.timing === medicationTiming &&
-            item.category.toLowerCase() === normalizedCategory.toLowerCase()
-    );
-    if (duplicated) {
-        return list;
-    }
-
-    return [
-        ...list,
-        {
-            id: `med-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
-            name: normalizedName,
-            category: normalizedCategory,
-            timing: medicationTiming,
-        },
-    ];
-}
-
 function toFriendlyError(code?: string, message?: string) {
     if (code === '23505' || message?.includes('duplicate key')) {
         return '이미 사용 중인 닉네임이에요.';
@@ -463,7 +268,9 @@ function toFriendlyError(code?: string, message?: string) {
 export default function ProfilePage() {
     const [loading, setLoading] = useState(true);
     const [userId, setUserId] = useState<string | null>(null);
-    const [activeTab, setActiveTab] = useState<ProfileTab>('food');
+    const [activeTab, setActiveTab] = useState<ProfileTab>(() =>
+        typeof window !== 'undefined' && window.location.hash === '#food-personalization' ? 'food' : 'concerns'
+    );
 
     const [foodPersonalization, setFoodPersonalization] = useState<FoodPersonalization>(() => parseFoodPersonalization(null));
     const [savedFoodPersonalization, setSavedFoodPersonalization] = useState<FoodPersonalization>(() => parseFoodPersonalization(null));
@@ -478,13 +285,6 @@ export default function ProfilePage() {
     const [ethnicity, setEthnicity] = useState('');
     const [cancerType, setCancerType] = useState('');
     const [cancerStage, setCancerStage] = useState('');
-    const [medicationSchedules, setMedicationSchedules] = useState<MedicationSchedule[]>([]);
-    const [medicationNameDraft, setMedicationNameDraft] = useState('');
-    const [medicationCategoryDraft, setMedicationCategoryDraft] = useState<(typeof MEDICATION_CATEGORY_OPTIONS)[number]>(
-        '미분류'
-    );
-    const [medicationTimingDraft, setMedicationTimingDraft] = useState<MedicationTiming>('breakfast');
-    const [isMedicationComposing, setIsMedicationComposing] = useState(false);
     const [treatmentStages, setTreatmentStages] = useState<TreatmentStageRow[]>([]);
     const [addStageType, setAddStageType] = useState<StageType>('diagnosis');
     const [addStageLabel, setAddStageLabel] = useState('');
@@ -499,9 +299,11 @@ export default function ProfilePage() {
 
     const [checking, setChecking] = useState(false);
     const [saving, setSaving] = useState(false);
-    const [savingMedicationInfo, setSavingMedicationInfo] = useState(false);
     const [savingTreatmentInfo, setSavingTreatmentInfo] = useState(false);
-    const [savingAdditionalConditions, setSavingAdditionalConditions] = useState(false);
+    const [savingConditionCount, setSavingConditionCount] = useState(0);
+    const [conditionsSaved, setConditionsSaved] = useState(false);
+    const confirmedConditionsRef = useRef<AdditionalCondition[]>([]);
+    const pendingConditionSavesRef = useRef(0);
     const [addingTreatmentStage, setAddingTreatmentStage] = useState(false);
     const [deletingTreatmentStageId, setDeletingTreatmentStageId] = useState<string | null>(null);
     const [isAvailable, setIsAvailable] = useState<boolean | null>(null);
@@ -668,31 +470,10 @@ export default function ProfilePage() {
             setCancerType(treatmentMeta?.cancerType ?? '');
             setCancerStage(treatmentMeta?.cancerStage === EMPTY_STAGE_LABEL ? '' : (treatmentMeta?.cancerStage ?? ''));
             setAdditionalConditions(metadata.additionalConditions);
-            const rawDietStore = localStorage.getItem(getDietStoreKey(uid));
-            const localStoredSchedules = parseStoredMedicationSchedules(rawDietStore);
-            const localStoredMeds = parseStoredMedications(rawDietStore);
-            const storedSchedules =
-                metadata.medicationSchedules.length > 0
-                    ? metadata.medicationSchedules
-                    : localStoredSchedules;
-            const storedMeds =
-                metadata.medications.length > 0
-                    ? metadata.medications
-                    : localStoredMeds;
-
-            const syncPatch: Partial<{
-                treatmentMeta: TreatmentMeta;
-                medications: string[];
-                medicationSchedules: MedicationSchedule[];
-            }> = {};
+            confirmedConditionsRef.current = metadata.additionalConditions;
+            const syncPatch: Partial<{ treatmentMeta: TreatmentMeta }> = {};
             if (!metadata.treatmentMeta && localTreatmentMeta) {
                 syncPatch.treatmentMeta = localTreatmentMeta;
-            }
-            if (metadata.medications.length === 0 && localStoredMeds.length > 0) {
-                syncPatch.medications = localStoredMeds;
-            }
-            if (metadata.medicationSchedules.length === 0 && localStoredSchedules.length > 0) {
-                syncPatch.medicationSchedules = localStoredSchedules;
             }
             if (Object.keys(syncPatch).length > 0) {
                 const updatedMetadata = buildUpdatedUserMetadata(authUser.user_metadata, syncPatch);
@@ -704,47 +485,6 @@ export default function ProfilePage() {
             if (!localTreatmentMeta && metadata.treatmentMeta) {
                 localStorage.setItem(getTreatmentMetaKey(uid), JSON.stringify(metadata.treatmentMeta));
             }
-            if (
-                (localStoredMeds.length === 0 && metadata.medications.length > 0) ||
-                (localStoredSchedules.length === 0 && metadata.medicationSchedules.length > 0)
-            ) {
-                let currentDietStore: Record<string, unknown> = {};
-                if (rawDietStore) {
-                    try {
-                        const parsed = JSON.parse(rawDietStore) as unknown;
-                        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-                            currentDietStore = parsed as Record<string, unknown>;
-                        }
-                    } catch {
-                        currentDietStore = {};
-                    }
-                }
-                localStorage.setItem(
-                    getDietStoreKey(uid),
-                    JSON.stringify({
-                        ...currentDietStore,
-                        medications: metadata.medications.length > 0 ? metadata.medications : localStoredMeds,
-                        medicationSchedules:
-                            metadata.medicationSchedules.length > 0
-                                ? metadata.medicationSchedules
-                                : localStoredSchedules,
-                    })
-                );
-            }
-            setMedicationSchedules(
-                storedSchedules.length > 0
-                    ? storedSchedules
-                    : storedMeds.map((name, index) => ({
-                          id: `legacy-med-${index}`,
-                          name,
-                          category: '미분류',
-                          timing: 'breakfast' as MedicationTiming,
-                      }))
-            );
-            setMedicationNameDraft('');
-            setMedicationCategoryDraft('미분류');
-            setMedicationTimingDraft('breakfast');
-
             const { data: prof, error: profError } = await supabase
                 .from('profiles')
                 .select('user_id, nickname, birth_year, sex, height_cm, weight_kg, ethnicity')
@@ -991,80 +731,6 @@ export default function ProfilePage() {
         setFeedback({ type: 'success', text: '기본 정보를 저장했어요.' });
     };
 
-    const saveMedicationInfo = async () => {
-        setFeedback(null);
-
-        if (!hasSupabaseEnv || !supabase) {
-            setFeedback({ type: 'error', text: '서비스 연결을 확인하고 있어요. 잠시 후 다시 이용해 주세요.' });
-            return;
-        }
-
-        if (!userId) {
-            setFeedback({ type: 'error', text: '로그인이 필요해요.' });
-            return;
-        }
-
-        if (medicationNameDraft.trim()) {
-            setFeedback({ type: 'error', text: '입력 중인 약이 있어요. 약 추가 버튼으로 칩에 등록한 뒤 저장해 주세요.' });
-            return;
-        }
-
-        const nextSchedules = medicationSchedules;
-        const nextMedications = mergeUniqueMedications(medicationNamesFromSchedules(nextSchedules), []);
-
-        setSavingMedicationInfo(true);
-
-        try {
-            const rawDietStore = localStorage.getItem(getDietStoreKey(userId));
-            let currentDietStore: Record<string, unknown> = {};
-
-            if (rawDietStore) {
-                try {
-                    const parsed = JSON.parse(rawDietStore) as unknown;
-                    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-                        currentDietStore = parsed as Record<string, unknown>;
-                    }
-                } catch {
-                    currentDietStore = {};
-                }
-            }
-
-            const { user: authUser, error: authError } = await getAuthSessionUser();
-            if (authError || !authUser) {
-                setFeedback({ type: 'error', text: '로그인이 만료되었어요. 다시 로그인해 주세요.' });
-                return;
-            }
-
-            const updatedMetadata = buildUpdatedUserMetadata(authUser.user_metadata, {
-                medications: nextMedications,
-                medicationSchedules: nextSchedules,
-            });
-            const { error: updateError } = await supabase.auth.updateUser({
-                data: updatedMetadata,
-            });
-            if (updateError) {
-                setFeedback({ type: 'error', text: '복용 약 정보를 서버에 저장하지 못했어요. 다시 시도해 주세요.' });
-                return;
-            }
-
-            localStorage.setItem(
-                getDietStoreKey(userId),
-                JSON.stringify({
-                    ...currentDietStore,
-                    medications: nextMedications,
-                    medicationSchedules: nextSchedules,
-                })
-            );
-            setMedicationSchedules(nextSchedules);
-            setMedicationNameDraft('');
-            setMedicationCategoryDraft('미분류');
-            setMedicationTimingDraft('breakfast');
-            setFeedback({ type: 'success', text: '복용 약 정보를 저장했어요.' });
-        } finally {
-            setSavingMedicationInfo(false);
-        }
-    };
-
     const saveTreatmentInfo = async () => {
         setFeedback(null);
 
@@ -1224,34 +890,39 @@ export default function ProfilePage() {
         setDeletingTreatmentStageId(null);
     };
 
-    const addMedicationScheduleDraft = () => {
-        const nextList = addMedicationSchedule(
-            medicationSchedules,
-            medicationNameDraft,
-            medicationCategoryDraft,
-            medicationTimingDraft
-        );
-        if (nextList.length === medicationSchedules.length) {
-            if (!medicationNameDraft.trim()) {
-                setFeedback({ type: 'error', text: '약 이름을 입력해 주세요.' });
-            }
-            return;
-        }
-
-        setMedicationSchedules(nextList);
-        setMedicationNameDraft('');
+    /** Show the tap at once, save in order, and fall back to the last saved list on failure. */
+    const changeConditions = async (update: (current: AdditionalCondition[]) => AdditionalCondition[]) => {
+        if (!userId) return;
         setFeedback(null);
+        setConditionsSaved(false);
+        setAdditionalConditions(update);
+        pendingConditionSavesRef.current += 1;
+        setSavingConditionCount(pendingConditionSavesRef.current);
+        const metadata = await patchAccountMetadata(userId, (scoped) => ({
+            additionalConditions: update(parseAdditionalConditionsFromUnknown(scoped.additionalConditions)),
+        }));
+        pendingConditionSavesRef.current -= 1;
+        setSavingConditionCount(pendingConditionSavesRef.current);
+        if (metadata) {
+            confirmedConditionsRef.current = readIamfineMetadata(metadata).additionalConditions;
+        } else {
+            setFeedback({ type: 'error', text: '저장하지 못했어요. 인터넷을 확인하고 다시 눌러 주세요.' });
+        }
+        if (pendingConditionSavesRef.current === 0) {
+            setAdditionalConditions(confirmedConditionsRef.current);
+            setConditionsSaved(Boolean(metadata));
+        }
     };
 
-    const removeMedicationScheduleDraft = (targetId: string) => {
-        setMedicationSchedules((prev) => prev.filter((item) => item.id !== targetId));
+    const toggleHealthConcern = (key: HealthConcernKey, selected: boolean) => {
+        void changeConditions((current) => setHealthConcern(current, key, selected));
     };
 
     const addAdditionalConditionByCatalog = (item: ConditionCatalogItem) => {
         setFeedback(null);
         const duplicated = additionalConditions.some((condition) => condition.code === item.code);
         if (duplicated) {
-            setFeedback({ type: 'error', text: '이미 추가된 질병이에요.' });
+            setFeedback({ type: 'error', text: '이미 넣은 병이에요.' });
             return;
         }
 
@@ -1263,19 +934,15 @@ export default function ProfilePage() {
             addedAt: new Date().toISOString(),
         };
 
-        setAdditionalConditions((prev) => [...prev, nextCondition]);
+        void changeConditions((current) => current.some((condition) => condition.code === item.code) ? current : [...current, nextCondition]);
         setAdditionalConditionDraft('');
-        setFeedback({
-            type: 'success',
-            text: `${item.name} (코드 ${item.code})을(를) 추가했어요. 저장 버튼으로 최종 반영해 주세요.`,
-        });
     };
 
     const addAdditionalConditionFromDraft = () => {
         setFeedback(null);
         const input = additionalConditionDraft.trim();
         if (!input) {
-            setFeedback({ type: 'error', text: '추가 질병 이름을 입력해 주세요.' });
+            setFeedback({ type: 'error', text: '병 이름을 적어 주세요.' });
             return;
         }
 
@@ -1293,7 +960,7 @@ export default function ProfilePage() {
         if (!matched) {
             setFeedback({
                 type: 'error',
-                text: '정확 일치하는 질병을 찾지 못했어요. 아래 추천 목록에서 선택해 주세요.',
+                text: '똑같은 이름을 찾지 못했어요. 아래에서 골라 주세요.',
             });
             return;
         }
@@ -1301,47 +968,8 @@ export default function ProfilePage() {
         addAdditionalConditionByCatalog(matched);
     };
 
-    const removeAdditionalConditionDraft = (targetId: string) => {
-        setAdditionalConditions((prev) => prev.filter((item) => item.id !== targetId));
-        setFeedback({ type: 'success', text: '추가 질병 목록에서 제거했어요. 저장 버튼으로 최종 반영해 주세요.' });
-    };
-
-    const saveAdditionalConditionInfo = async () => {
-        setFeedback(null);
-
-        if (!hasSupabaseEnv || !supabase) {
-            setFeedback({ type: 'error', text: '서비스 연결을 확인하고 있어요. 잠시 후 다시 이용해 주세요.' });
-            return;
-        }
-
-        if (!userId) {
-            setFeedback({ type: 'error', text: '로그인이 필요해요.' });
-            return;
-        }
-
-        setSavingAdditionalConditions(true);
-        try {
-            const { user: authUser, error: authError } = await getAuthSessionUser();
-            if (authError || !authUser) {
-                setFeedback({ type: 'error', text: '로그인이 만료되었어요. 다시 로그인해 주세요.' });
-                return;
-            }
-
-            const updatedMetadata = buildUpdatedUserMetadata(authUser.user_metadata, {
-                additionalConditions,
-            });
-            const { error: updateError } = await supabase.auth.updateUser({
-                data: updatedMetadata,
-            });
-            if (updateError) {
-                setFeedback({ type: 'error', text: '추가 질병 정보를 서버에 저장하지 못했어요. 다시 시도해 주세요.' });
-                return;
-            }
-
-            setFeedback({ type: 'success', text: '추가 질병 정보를 저장했어요.' });
-        } finally {
-            setSavingAdditionalConditions(false);
-        }
+    const removeCondition = (targetId: string) => {
+        void changeConditions((current) => current.filter((item) => item.id !== targetId));
     };
 
     const saveFoodPersonalization = async () => {
@@ -1378,9 +1006,8 @@ export default function ProfilePage() {
         savingFoodPersonalization ||
         checking ||
         saving ||
-        savingMedicationInfo ||
         savingTreatmentInfo ||
-        savingAdditionalConditions ||
+        savingConditionCount > 0 ||
         addingTreatmentStage ||
         deletingTreatmentStageId !== null;
 
@@ -1428,7 +1055,7 @@ export default function ProfilePage() {
         <main className="profilePage mx-auto w-full max-w-3xl space-y-6">
             <header className="uiPageHeader">
                 <h1>내 정보</h1>
-                <p>나의 몸 상태와 식습관에 맞춰 식단을 준비해요.</p>
+                <p>누른 내용에 맞춰 식단이 바뀌어요.</p>
             </header>
 
             {feedback && (
@@ -1444,7 +1071,7 @@ export default function ProfilePage() {
                 </section>
             )}
 
-            <nav aria-label="내 정보 항목" className="uiSegmented profileTabs grid grid-cols-2 gap-2 sm:grid-cols-5">
+            <nav aria-label="내 정보 항목" className="uiSegmented profileTabs grid grid-cols-2 gap-2 sm:grid-cols-4">
                 {PROFILE_TABS.map((tab) => {
                     const selected = activeTab === tab.key;
                     return (
@@ -1453,7 +1080,7 @@ export default function ProfilePage() {
                             type="button"
                             onClick={() => { setActiveTab(tab.key); setFeedback(null); }}
                             aria-pressed={selected}
-                            className="uiButton uiButton--ghost whitespace-nowrap last:col-span-2 sm:last:col-span-1"
+                            className="uiButton uiButton--ghost whitespace-nowrap"
                         >
                             {tab.label}
                         </button>
@@ -1675,227 +1302,57 @@ export default function ProfilePage() {
                 </section>
             )}
 
-            {activeTab === 'medication' && (
-                <section className="uiCard profileSection">
-                    <h2 className="text-xl font-bold tracking-tight text-[var(--ui-ink)]">약 복용 정보</h2>
-                    <p className="mt-2 text-sm text-[var(--ui-muted)]">
-                        약 이름과 복용 시간을 기록해 주세요.
-                    </p>
-
-                    <fieldset className="profileFieldGroup mt-7">
-                        <legend className="text-base font-semibold text-[var(--ui-ink)]">복용 약 추가 (선택)</legend>
-                        <div className="mt-4 grid gap-x-6 gap-y-5 sm:grid-cols-2">
-                            <label className="block text-base font-semibold text-[var(--ui-ink)] sm:col-span-2" htmlFor="medication-name">
-                                약 이름
-                                <input
-                                    id="medication-name"
-                                    aria-label="복용 약 이름"
-                                    enterKeyHint="done"
-                                    value={medicationNameDraft}
-                                    onChange={(event) => setMedicationNameDraft(event.target.value)}
-                                    onCompositionStart={() => setIsMedicationComposing(true)}
-                                    onCompositionEnd={() => setIsMedicationComposing(false)}
-                                    onKeyDown={(event) => {
-                                        if (event.key === 'Enter') {
-                                            if (isMedicationComposing || event.nativeEvent.isComposing) {
-                                                return;
-                                            }
-                                            event.preventDefault();
-                                            addMedicationScheduleDraft();
-                                        }
-                                    }}
-                                    placeholder="약 이름"
-                                    className="profileInput mt-2 min-w-0 w-full rounded-xl border px-4 py-3 text-base"
-                                />
-                            </label>
-                            <label className="text-base font-semibold text-[var(--ui-ink)]">
-                                약 분류
-                                <select
-                                    value={medicationCategoryDraft}
-                                    onChange={(event) =>
-                                        setMedicationCategoryDraft(event.target.value as (typeof MEDICATION_CATEGORY_OPTIONS)[number])
-                                    }
-                                    className="profileInput mt-2 min-w-0 w-full rounded-xl border px-4 py-3 text-base"
-                                >
-                                    {MEDICATION_CATEGORY_OPTIONS.map((option) => (
-                                        <option key={option} value={option}>
-                                            {option}
-                                        </option>
-                                    ))}
-                                </select>
-                            </label>
-                            <label className="text-base font-semibold text-[var(--ui-ink)]">
-                                복용 시간
-                                <select
-                                    value={medicationTimingDraft}
-                                    onChange={(event) => setMedicationTimingDraft(event.target.value as MedicationTiming)}
-                                    className="profileInput mt-2 min-w-0 w-full rounded-xl border px-4 py-3 text-base"
-                                >
-                                    {MEDICATION_TIMING_OPTIONS.map((option) => (
-                                        <option key={option.value} value={option.value}>
-                                            {option.label}
-                                        </option>
-                                    ))}
-                                </select>
-                            </label>
-                        </div>
-                        <div className="mt-5">
-                            <button
-                                type="button"
-                                onClick={addMedicationScheduleDraft}
-                                className="uiButton uiButton--secondary"
-                            >
-                                약 추가
-                            </button>
-                        </div>
-                        <p className="mt-3 text-sm text-[var(--ui-muted)]">
-                            이름/분류/복용 시기로 등록하면 식단 제안과 오늘 기록에서 복용 확인이 가능해요.
-                        </p>
-                    </fieldset>
-                    <div className="profileFieldGroup mt-8 border-t border-[var(--ui-border)] pt-8">
-                        <h3 className="text-base font-semibold text-[var(--ui-ink)]">등록한 복용 약</h3>
-                        <div className="mt-4 grid gap-3">
-                            {medicationSchedules.length === 0 ? (
-                                <p className="text-sm text-[var(--ui-muted)]">추가된 약이 없어요.</p>
-                            ) : (
-                                medicationSchedules.map((medication) => (
-                                    <article
-                                        key={medication.id}
-                                        className="profileListItem flex flex-wrap items-center justify-between gap-4"
-                                    >
-                                        <div>
-                                            <p className="text-base font-semibold text-[var(--ui-ink)]">{medication.name}</p>
-                                            <p className="mt-2 text-sm text-[var(--ui-muted)]">{MEDICATION_TIMING_OPTIONS.find((option) => option.value === medication.timing)?.label} · {medication.category}</p>
-                                        </div>
-                                        <button
-                                            type="button"
-                                            onClick={() => removeMedicationScheduleDraft(medication.id)}
-                                            className="uiButton uiButton--ghost uiButton--small"
-                                        >
-                                            삭제
-                                        </button>
-                                    </article>
-                                ))
-                            )}
-                        </div>
-                    </div>
-
-                    <button
-                        type="button"
-                        onClick={saveMedicationInfo}
-                        disabled={isAnyProfileActionBusy}
-                        className="uiButton uiButton--primary mt-6 w-full sm:w-auto"
-                    >
-                        {savingMedicationInfo ? '저장 중…' : '약 복용 정보 저장'}
-                    </button>
-                </section>
-            )}
-
-            {activeTab === 'additional_disease' && (
-                <section className="uiCard profileSection">
-                    <h2 className="text-xl font-bold tracking-tight text-[var(--ui-ink)]">함께 관리할 질환</h2>
-                    <p className="mt-2 text-sm text-[var(--ui-muted)]">
-                        함께 관리 중인 질환이 있다면 알려 주세요. 담당 의료진의 식사 지침을 먼저 따라 주세요.
-                    </p>
-
-                    <div className="profileFieldGroup mt-7">
-                        <label htmlFor="additional-condition" className="block text-base font-semibold text-[var(--ui-ink)]">질병명 입력 또는 선택</label>
-                        <div className="mt-3 flex flex-col gap-3 sm:flex-row">
+            {activeTab === 'concerns' && (
+                <HealthConcerns
+                    conditions={additionalConditions}
+                    saving={savingConditionCount > 0}
+                    saved={conditionsSaved}
+                    onToggle={toggleHealthConcern}
+                >
+                    <details className="profileGuidance">
+                        <summary className="flex min-h-14 cursor-pointer items-center text-base font-semibold">다른 병 찾아서 넣기</summary>
+                        <div className="mt-2 flex flex-col gap-3 sm:flex-row">
                             <input
-                                id="additional-condition"
-                                aria-label="추가 질병명"
+                                aria-label="병 이름"
                                 enterKeyHint="done"
                                 value={additionalConditionDraft}
                                 onChange={(event) => setAdditionalConditionDraft(event.target.value)}
                                 onCompositionStart={() => setIsConditionComposing(true)}
                                 onCompositionEnd={() => setIsConditionComposing(false)}
                                 onKeyDown={(event) => {
-                                    if (event.key !== 'Enter') {
-                                        return;
-                                    }
-                                    if (isConditionComposing || event.nativeEvent.isComposing) {
-                                        return;
-                                    }
+                                    if (event.key !== 'Enter' || isConditionComposing || event.nativeEvent.isComposing) return;
                                     event.preventDefault();
                                     addAdditionalConditionFromDraft();
                                 }}
-                                placeholder="예: 감기, 고혈압, 고지혈증"
-                                className="profileInput min-w-0 w-full rounded-xl border px-4 py-3 text-base flex-1"
+                                placeholder="병 이름 (예: 간염)"
+                                className="profileInput min-w-0 w-full flex-1"
                             />
-                            <button
-                                type="button"
-                                onClick={addAdditionalConditionFromDraft}
-                                className="uiButton uiButton--secondary"
-                            >
-                                질병 추가
-                            </button>
+                            <button type="button" onClick={addAdditionalConditionFromDraft} className="uiButton uiButton--secondary">넣기</button>
                         </div>
-                    </div>
-
-                    <div className="profileSummary mt-6">
-                        <p className="text-sm font-semibold text-[var(--ui-ink)]">
-                            추천 질병명(통계분류포털 KCD 전체 코드 검색)
-                        </p>
-                        {loadingConditionSuggestions && (
-                            <p className="mt-2 text-sm text-[var(--ui-muted)]">검색 중…</p>
+                        {additionalConditionDraft.trim() && (
+                            <div className="mt-4 flex flex-wrap gap-2">
+                                {loadingConditionSuggestions && <p className="w-full text-base text-[var(--ui-muted)]" role="status">찾고 있어요…</p>}
+                                {conditionSuggestions.slice(0, 8).map((item) => (
+                                    <button key={`${item.code}-${item.name}`} type="button" onClick={() => addAdditionalConditionByCatalog(item)} className="uiButton">
+                                        {item.name}
+                                    </button>
+                                ))}
+                            </div>
                         )}
-                        <div className="mt-4 flex flex-wrap gap-3">
-                            {conditionSuggestions.map((item) => (
-                                <button
-                                    key={`${item.code}-${item.name}`}
-                                    type="button"
-                                    onClick={() => addAdditionalConditionByCatalog(item)}
-                                    className="uiButton uiButton--secondary"
-                                >
-                                    {item.name} ({item.code})
-                                </button>
+                    </details>
+                    {otherConditions(additionalConditions).length > 0 && (
+                        <ul className="mt-2 grid gap-2">
+                            {otherConditions(additionalConditions).map((condition) => (
+                                <li key={condition.id} className="profileListItem flex items-center justify-between gap-3">
+                                    <span className="min-w-0 text-base font-semibold">{condition.name}</span>
+                                    <button type="button" onClick={() => removeCondition(condition.id)} className="uiButton uiButton--ghost uiButton--small shrink-0">
+                                        지우기<span className="sr-only">, {condition.name}</span>
+                                    </button>
+                                </li>
                             ))}
-                        </div>
-                    </div>
-
-                    <div className="mt-6 grid gap-3">
-                        {additionalConditions.length === 0 ? (
-                            <p className="text-sm text-[var(--ui-muted)]">
-                                아직 등록된 추가 질병이 없어요. 회복된 질병은 카드의 삭제 버튼으로 제거할 수 있어요.
-                            </p>
-                        ) : (
-                            additionalConditions.map((condition) => (
-                                <article
-                                    key={condition.id}
-                                    className="profileListItem"
-                                >
-                                    <div className="flex flex-col gap-2 sm:flex-row sm:items-start sm:justify-between">
-                                        <div className="min-w-0">
-                                            <p className="text-base font-semibold text-[var(--ui-ink)]">{condition.name}</p>
-                                            <p className="mt-2 text-sm text-[var(--ui-muted)]">
-                                                코드: {condition.code} · 분류: {condition.category}
-                                            </p>
-                                            <p className="mt-2 text-sm text-[var(--ui-muted)]">
-                                                추가일: {new Date(condition.addedAt).toLocaleDateString('ko-KR')}
-                                            </p>
-                                        </div>
-                                        <button
-                                            type="button"
-                                            onClick={() => removeAdditionalConditionDraft(condition.id)}
-                                            className="uiButton uiButton--ghost uiButton--small self-start"
-                                        >
-                                            목록에서 삭제
-                                        </button>
-                                    </div>
-                                </article>
-                            ))
-                        )}
-                    </div>
-
-                    <button
-                        type="button"
-                        onClick={saveAdditionalConditionInfo}
-                        disabled={isAnyProfileActionBusy}
-                        className="uiButton uiButton--primary mt-6 w-full sm:w-auto"
-                    >
-                        {savingAdditionalConditions ? '저장 중…' : '질환 정보 저장'}
-                    </button>
-                </section>
+                        </ul>
+                    )}
+                </HealthConcerns>
             )}
 
             {activeTab === 'treatment' && (
@@ -2052,6 +1509,11 @@ export default function ProfilePage() {
                     </div>
                 </section>
             )}
+
+            <Link href="/medicine" className="uiCard flex min-h-16 items-center gap-3 px-5 py-4 text-base font-semibold">
+                <span className="flex-1">드시는 약은 여기서 관리해요</span>
+                <ChevronRight className="h-5 w-5 shrink-0 text-[var(--ui-muted)]" aria-hidden="true" />
+            </Link>
         </main>
     );
 }
