@@ -27,8 +27,8 @@
 }
 
 .header h3 svg { color: var(--ui-accent); flex-shrink: 0; }
-.progress { color: var(--ui-accent); font-size: 0.8125rem; font-weight: 650; }
-.notice { margin: 0.45rem 0 0.8rem; color: var(--ui-muted); font-size: 0.8125rem; line-height: 1.5; }
+.progress { color: var(--ui-accent); font-size: 0.875rem; font-weight: 650; }
+.notice { margin: 0.45rem 0 0.8rem; color: var(--ui-muted); font-size: 0.875rem; line-height: 1.5; }
 .list { display: grid; gap: 0.5rem; margin: 0; padding: 0; list-style: none; }
 
 .row {
@@ -50,12 +50,12 @@
 .row[data-disabled="true"] { cursor: default; }
 .row input { width: 22px; height: 22px; margin: 0; accent-color: var(--ui-primary); cursor: inherit; }
 .details { display: grid; min-width: 0; gap: 0.2rem; }
-.timing { display: flex; align-items: center; gap: 0.3rem; color: var(--ui-accent); font-size: 0.8125rem; line-height: 1.4; }
+.timing { display: flex; align-items: center; gap: 0.3rem; color: var(--ui-accent); font-size: 0.875rem; line-height: 1.4; }
 .timing svg { flex-shrink: 0; }
-.name { font-size: 0.9375rem; font-weight: 650; line-height: 1.5; overflow-wrap: anywhere; }
-.state { max-width: 4rem; color: var(--ui-muted); font-size: 0.8125rem; line-height: 1.45; text-align: right; }
+.name { font-size: 1.0625rem; font-weight: 650; line-height: 1.5; overflow-wrap: anywhere; }
+.state { max-width: 4rem; color: var(--ui-muted); font-size: 0.875rem; line-height: 1.45; text-align: right; }
 .row[data-taken="true"] .state { color: var(--ui-accent); font-weight: 650; }
-.error { margin: 0.75rem 0 0; padding-left: 0.65rem; border-left: 3px solid #cb5248; color: var(--ui-ink); font-size: 0.8125rem; line-height: 1.6; }
+.error { margin: 0.75rem 0 0; padding-left: 0.65rem; border-left: 3px solid #cb5248; color: var(--ui-ink); font-size: 0.875rem; line-height: 1.6; }
 
 .badge {
     position: absolute;
@@ -71,7 +71,7 @@
     border-radius: 999px;
     background: var(--ui-surface);
     color: var(--ui-accent);
-    font-size: 0.625rem;
+    font-size: 0.875rem;
     font-weight: 650;
     line-height: 1.4;
     white-space: nowrap;

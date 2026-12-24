@@ -3,6 +3,8 @@
 @theme inline {
   --font-sans: var(--font-geist-sans), -apple-system, BlinkMacSystemFont, "Apple SD Gothic Neo", "Noto Sans KR", sans-serif;
   --font-mono: var(--font-geist-mono);
+  --text-xs: 0.875rem;
+  --text-sm: 0.9375rem;
   --color-gray-50: #fafafa;
   --color-gray-100: #f5f5f7;
   --color-gray-200: #e5e5ea;
@@ -28,6 +30,10 @@
   --ui-primary: #0071e3;
   --ui-primary-hover: #0066cc;
   --ui-on-primary: #fff;
+  --ui-warn-soft: #fff4e0;
+  --ui-warn-ink: #8a4b00;
+  --ui-warn: #d97a06;
+  --ui-danger-ink: #b3261e;
   --ui-news-bg: var(--ui-surface);
   --ui-news-ink: var(--ui-accent);
   --ui-news-border: var(--ui-border);
@@ -47,10 +53,14 @@ html.dark {
   --ui-primary: #0a84ff;
   --ui-primary-hover: #409cff;
   --ui-on-primary: #000000;
+  --ui-warn-soft: #3a2a10;
+  --ui-warn-ink: #ffcf8a;
+  --ui-warn: #f0a43a;
+  --ui-danger-ink: #ffb4ab;
   color-scheme: dark;
 }
 html {
-  font-size: calc(16px * var(--ui-text-scale));
+  font-size: calc(17px * var(--ui-text-scale));
   -webkit-text-size-adjust: 100%;
   text-size-adjust: 100%;
   scroll-padding-top: 6rem;
@@ -170,7 +180,7 @@ input[type="checkbox"], input[type="radio"] { accent-color: var(--ui-accent); }
   padding: 0.7rem 0.85rem; border: 1px solid var(--ui-border); border-radius: 15px;
   background: var(--ui-surface); color: var(--ui-ink); text-decoration: none;
 }
-.nextVisitSummary__label { display: flex; align-items: center; gap: 0.35rem; color: var(--ui-accent); font-size: 0.8125rem; font-weight: 600; line-height: 1.4; }
+.nextVisitSummary__label { display: flex; align-items: center; gap: 0.35rem; color: var(--ui-accent); font-size: 0.875rem; font-weight: 600; line-height: 1.4; }
 .nextVisitSummary__label svg { flex-shrink: 0; }
 .nextVisitSummary__date { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem; margin-top: 0.25rem; font-size: 1rem; font-weight: 700; line-height: 1.4; }
 .nextVisitSummary__dday { color: var(--ui-accent); font-size: 0.875rem; }
@@ -261,7 +271,7 @@ input[type="checkbox"], input[type="radio"] { accent-color: var(--ui-accent); }
 .welcomePanel { padding: 2.5rem; border-radius: 24px; background: var(--ui-accent-soft); }
 .recommendationOverview { display: grid; grid-template-columns: minmax(0, 1fr); gap: 1rem; }
 .recommendationOverview > .uiPageHeader { min-width: 0; padding: 0.25rem 0.25rem 0.75rem; }
-.recommendationOverview > .uiPageHeader > p:first-child { margin-bottom: 0.35rem; font-size: 0.8125rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.recommendationOverview > .uiPageHeader > p:first-child { margin-bottom: 0.35rem; font-size: 0.875rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .recommendationOverview > .nextVisitSummary { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 0.25rem 0.5rem; border: 1px solid var(--ui-border); }
 .recommendationOverview .nextVisitSummary__label, .recommendationOverview .nextVisitSummary__details { grid-column: 1; }
 .recommendationOverview .nextVisitSummary__date { grid-column: 2; grid-row: 1 / span 2; margin: 0; }
@@ -271,16 +281,15 @@ input[type="checkbox"], input[type="radio"] { accent-color: var(--ui-accent); }
   .recommendationOverview > .recommendationPlan { grid-column: 1 / -1; grid-row: 2; }
   .recommendationOverview > .nextVisitSummary { grid-column: 2; grid-row: 1; display: flex; align-items: stretch; }
 }
-.recommendationWorkspace .dailyVerseLabel { margin-bottom: 0.3rem; font-size: 0.75rem; font-weight: 500; color: var(--ui-muted); }
+.recommendationWorkspace .dailyVerseLabel { margin-bottom: 0.3rem; font-size: 0.875rem; font-weight: 500; color: var(--ui-muted); }
 .recommendationWorkspace .dailyVerseText { font-size: clamp(1.05rem, 2.2vw, 1.35rem); font-weight: 500; line-height: 1.75; letter-spacing: -0.035em; }
-.recommendationWorkspace .dailyVerseMeta { margin-top: 0.5rem; font-size: 0.75rem; }
+.recommendationWorkspace .dailyVerseMeta { margin-top: 0.5rem; font-size: 0.875rem; }
 .recommendationWorkspace .nextVisitSummary { border: 0; background: var(--ui-surface); padding: 1rem; border-radius: 12px; }
 .recommendationPlan { padding: 1.5rem; background: var(--ui-surface); border: 1px solid var(--ui-border); border-radius: 20px; }
 .recommendationPlanHeader { display: flex; align-items: center; justify-content: space-between; gap: 0.75rem; }
 .recommendationDateControls { display: flex; flex-shrink: 0; gap: 0.4rem; }
 .recommendationPlanHeader .uiIconButton { border: 0; background: transparent; color: var(--ui-muted); }
 .recommendationPlanHeader h2 { font-size: 1.25rem; letter-spacing: -0.035em; }
-.recommendationPlanHint { margin: 0.75rem 0 1.25rem; color: var(--ui-muted); font-size: 0.875rem; }
 .recommendationMealChoices { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 0.75rem; }
 .recommendationMealChoice { position: relative; display: flex; flex-direction: column; align-items: center; gap: 0.45rem; min-width: 0; padding: 1rem 0.5rem; border: 1px solid transparent; border-radius: 16px; background: var(--meal-choice-bg); color: var(--ui-ink); font-size: 1.0625rem; transition: border-color 160ms ease; }
 
@@ -294,12 +303,12 @@ input[type="checkbox"], input[type="radio"] { accent-color: var(--ui-accent); }
 .recommendationDisclosure .healthNews { margin-top: 0; padding: 0.5rem 0; border: 0; background: transparent; }
 .recommendationAdjustment { padding-block: 0.5rem; }
 .recommendationAdjustment .galaxySafeHeader { align-items: center; min-height: 44px; }
-.dietDisclaimer { padding: 0.4rem 0.25rem; color: var(--ui-muted); font-size: 0.75rem; line-height: 1.7; }
+.dietDisclaimer { padding: 0.4rem 0.25rem; color: var(--ui-muted); font-size: 0.875rem; line-height: 1.7; }
 .mealDialog { position: fixed; inset: 0; width: calc(100% - 2rem); max-width: 540px; max-height: min(85dvh, 800px); margin: auto; padding: 0; overflow: hidden; border: 1px solid var(--ui-border); border-radius: 24px; background: var(--ui-surface); color: var(--ui-ink); box-shadow: 0 24px 90px #00000033; }
 .mealDialog::backdrop { background: #00000066; backdrop-filter: blur(4px); }
 .mealDialogInner { display: flex; flex-direction: column; max-height: min(85dvh, 800px); }
 .mealDialogHeader { flex-shrink: 0; display: flex; align-items: center; justify-content: space-between; gap: 1rem; padding: 1.5rem 1.5rem 1.15rem; }
-.mealDialogHeader p { margin-bottom: 0.25rem; color: var(--ui-muted); font-size: 0.8125rem; }
+.mealDialogHeader p { margin-bottom: 0.25rem; color: var(--ui-muted); font-size: 0.875rem; }
 .mealDialogHeader h2 { font-size: 1.35rem; line-height: 1.4; letter-spacing: -0.035em; font-weight: 700; }
 .mealDialogHeader .uiIconButton { border: 0; background: var(--ui-surface-muted); border-radius: 50%; }
 .mealDialogTabs { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 0.25rem; flex-shrink: 0; margin: 0 1.5rem; padding: 0.25rem; border-radius: 12px; background: var(--ui-surface-muted); }
@@ -319,7 +328,7 @@ input[type="checkbox"], input[type="radio"] { accent-color: var(--ui-accent); }
 .recommendedPortions dl { margin-bottom: 1rem; }
 .recommendedPortions dl > div { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 0.25rem 1rem; padding: 0.65rem 0; border-bottom: 1px solid var(--ui-border); font-size: 0.875rem; }
 .recommendedPortions dd { color: var(--ui-muted); }
-.recommendedPortions > p { margin: 0.5rem 0; font-size: 0.8125rem; color: var(--ui-muted); }
+.recommendedPortions > p { margin: 0.5rem 0; font-size: 0.875rem; color: var(--ui-muted); }
 .snackSuggestion { margin-bottom: 1rem; }
 @media (hover: hover) {
   .recommendationMealChoice:hover { border-color: var(--ui-accent); }
@@ -330,7 +339,6 @@ input[type="checkbox"], input[type="radio"] { accent-color: var(--ui-accent); }
   .recommendationPlan { padding: 1rem; }
   .recommendationPlanHeader { flex-wrap: nowrap; }
   .recommendationPlanHeader h2 { font-size: 1.0625rem; }
-  .recommendationPlanHint { margin-top: 1rem; font-size: 0.8125rem; }
   .recommendationMealChoices { gap: 0.5rem; }
   .recommendationMealChoice { padding: 0.8rem 0.35rem; gap: 0.4rem; font-size: 1rem; border-radius: 14px; }
 
@@ -348,7 +356,7 @@ input[type="checkbox"], input[type="radio"] { accent-color: var(--ui-accent); }
   .mealDialogInner { max-height: var(--meal-dialog-height); padding: 0 env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left); }
   .mealDialogHeader { padding: 0.6rem 1rem; }
   .mealDialogHeader h2 { font-size: 1.125rem; }
-  .mealDialogHeader p { margin: 0; font-size: 0.75rem; }
+  .mealDialogHeader p { margin: 0; font-size: 0.875rem; }
   .mealDialogTabs { margin-inline: 1rem; }
   .mealDialogBody { padding: 0.75rem 1rem; }
   .mealDialogMain { padding: 0.75rem; font-size: 1.125rem; }
@@ -361,9 +369,8 @@ input[type="checkbox"], input[type="radio"] { accent-color: var(--ui-accent); }
 .profileSection { padding: var(--profile-section-space); }
 .profileSection > h2 { font-size: 1.25rem; line-height: 1.5; }
 .profileSection h2, .profileSection h3, .profileSection legend { color: var(--ui-ink); }
-.profileTabs { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 0.4rem; padding: 0.45rem; }
+.profileTabs { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 0.4rem; padding: 0.45rem; }
 .profileTabs > button { min-height: 50px; }
-.profileTabs > button:last-child { grid-column: auto; }
 .profileFieldGroup { min-width: 0; }
 .profileFieldGroup legend { margin-bottom: 0.5rem; font-size: 1.0625rem; font-weight: 700; line-height: 1.7; }
 .profileChoice { min-height: 58px; padding: 1rem; border: 1px solid var(--ui-control-border); border-radius: 12px; background: var(--ui-surface); color: var(--ui-ink); font-size: 1rem; line-height: 1.6; }
@@ -416,8 +423,8 @@ input[type="checkbox"], input[type="radio"] { accent-color: var(--ui-accent); }
   .appMain { padding: 1rem max(1rem, env(safe-area-inset-right)) calc(6rem + env(safe-area-inset-bottom)) max(1rem, env(safe-area-inset-left)); }
   .desktopNavigation { display: none; }
   .bottomNavigation {
-    position: fixed; z-index: 35; inset: auto 0 0; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr));
-    padding: 0.5rem max(0.75rem, env(safe-area-inset-right)) max(0.5rem, env(safe-area-inset-bottom)) max(0.75rem, env(safe-area-inset-left));
+    position: fixed; z-index: 35; inset: auto 0 0; display: grid; grid-template-columns: repeat(5, minmax(0, 1fr));
+    padding: 0.4rem max(0.35rem, env(safe-area-inset-right)) max(0.5rem, env(safe-area-inset-bottom)) max(0.75rem, env(safe-area-inset-left));
     border-top: 1px solid var(--ui-border); background: var(--ui-surface);
   }
   .bottomNavigation a {
@@ -435,7 +442,6 @@ input[type="checkbox"], input[type="radio"] { accent-color: var(--ui-accent); }
   .profilePage { --profile-section-space: 1.25rem; }
   .profileTabs { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); overflow: visible; }
   .profileTabs > button { min-width: 0; padding-inline: 0.5rem; white-space: normal; }
-  .profileTabs > button:last-child { grid-column: 1 / -1; }
   .profileChoice { padding: 0.85rem; }
   .profileSummary, .profileListItem { padding: 1.1rem; }
 }
@@ -465,13 +471,13 @@ input[type="checkbox"], input[type="radio"] { accent-color: var(--ui-accent); }
 }
 .dark .mealNutrition { --nutrition-carb: #8db8f4; --nutrition-protein: #79c9bb; --nutrition-fat: #e0ba6d; }
 .mealNutritionTop { display: flex; align-items: flex-start; justify-content: space-between; flex-wrap: wrap; gap: 0.6rem 1rem; }
-.mealNutritionEyebrow { color: var(--ui-muted); font-size: 0.8125rem; line-height: 1.6; }
+.mealNutritionEyebrow { color: var(--ui-muted); font-size: 0.875rem; line-height: 1.6; }
 .mealNutritionEnergy { margin-top: 0.2rem; font-size: clamp(1.7rem, 5vw, 2.1rem); font-weight: 700; line-height: 1.35; letter-spacing: -0.04em; font-variant-numeric: tabular-nums; }
 .mealNutritionEnergy > span { font-size: 0.875rem; font-weight: 500; letter-spacing: 0; color: var(--ui-muted); }
-.mealNutritionEstimate { flex-shrink: 0; padding: 0.25rem 0.6rem; border-radius: 6px; background: var(--ui-accent-soft); color: var(--ui-accent); font-size: 0.75rem; font-weight: 600; line-height: 1.5; }
-.mealNutritionCoverage { margin-top: 0.6rem; font-size: 0.8125rem; font-weight: 600; color: var(--ui-accent); }
-.mealNutritionNote { margin-top: 0.65rem; color: var(--ui-muted); font-size: 0.8125rem; line-height: 1.7; }
-.mealNutritionChartLabel { margin: 1.25rem 0 0.6rem; font-size: 0.8125rem; font-weight: 600; }
+.mealNutritionEstimate { flex-shrink: 0; padding: 0.25rem 0.6rem; border-radius: 6px; background: var(--ui-accent-soft); color: var(--ui-accent); font-size: 0.875rem; font-weight: 600; line-height: 1.5; }
+.mealNutritionCoverage { margin-top: 0.6rem; font-size: 0.875rem; font-weight: 600; color: var(--ui-accent); }
+.mealNutritionNote { margin-top: 0.65rem; color: var(--ui-muted); font-size: 0.875rem; line-height: 1.7; }
+.mealNutritionChartLabel { margin: 1.25rem 0 0.6rem; font-size: 0.875rem; font-weight: 600; }
 .mealNutritionBar { display: flex; gap: 2px; height: 18px; overflow: hidden; border-radius: 6px; background: var(--ui-surface-muted); }
 .mealNutritionBar > span { display: block; min-width: 0; height: 100%; }
 .mealNutrition [data-nutrient="carb"] { background: var(--nutrition-carb); }
@@ -484,20 +490,20 @@ input[type="checkbox"], input[type="radio"] { accent-color: var(--ui-accent); }
 .mealNutritionSwatch { display: inline-block; width: 8px; height: 8px; flex-shrink: 0; border-radius: 50%; }
 .mealNutritionValues dd { display: grid; grid-template-columns: auto minmax(74px, auto); align-items: baseline; gap: 0.75rem; margin: 0; text-align: right; font-variant-numeric: tabular-nums; }
 .mealNutritionValues strong { font-weight: 650; white-space: nowrap; }
-.mealNutritionValues dd > span { color: var(--ui-muted); font-size: 0.75rem; white-space: nowrap; }
+.mealNutritionValues dd > span { color: var(--ui-muted); font-size: 0.875rem; white-space: nowrap; }
 .mealNutritionSources { margin-top: 0.8rem; border-top: 1px solid var(--ui-border); }
-.mealNutritionSources > summary { display: flex; align-items: center; justify-content: space-between; gap: 0.6rem; min-height: 48px; padding-top: 0.6rem; list-style: none; font-size: 0.8125rem; font-weight: 600; }
+.mealNutritionSources > summary { display: flex; align-items: center; justify-content: space-between; gap: 0.6rem; min-height: 48px; padding-top: 0.6rem; list-style: none; font-size: 0.875rem; font-weight: 600; }
 .mealNutritionSources > summary::-webkit-details-marker { display: none; }
 .mealNutritionSources > summary::after { content: ""; width: 6px; height: 6px; flex-shrink: 0; margin-right: 0.25rem; border-right: 1.5px solid var(--ui-muted); border-bottom: 1.5px solid var(--ui-muted); transform: rotate(45deg); }
 .mealNutritionSources[open] > summary::after { transform: rotate(225deg); }
 .mealNutritionSources ul { margin-top: 0.4rem; padding: 0; list-style: none; }
 .mealNutritionSources li { margin: 0; padding: 0.8rem 0; border-bottom: 1px solid var(--ui-border); }
 .mealNutritionSources li:last-child { border-bottom: 0; }
-.mealNutritionSourceHeading { display: flex; align-items: baseline; justify-content: space-between; flex-wrap: wrap; gap: 0.2rem 0.75rem; font-size: 0.8125rem; font-weight: 600; }
+.mealNutritionSourceHeading { display: flex; align-items: baseline; justify-content: space-between; flex-wrap: wrap; gap: 0.2rem 0.75rem; font-size: 0.875rem; font-weight: 600; }
 .mealNutritionSourceHeading > span:last-child { color: var(--ui-muted); white-space: nowrap; font-variant-numeric: tabular-nums; }
-.mealNutritionSources li > p { margin-top: 0.3rem; font-size: 0.75rem; line-height: 1.7; color: var(--ui-muted); }
-.mealNutritionSources a { display: inline-flex; align-items: center; gap: 0.3rem; min-height: 44px; font-size: 0.75rem; font-weight: 600; color: var(--ui-accent); text-decoration: underline; text-underline-offset: 0.2em; }
-.mealNutritionMissing { margin-top: 0.5rem; font-size: 0.8125rem; line-height: 1.7; color: var(--ui-muted); }
+.mealNutritionSources li > p { margin-top: 0.3rem; font-size: 0.875rem; line-height: 1.7; color: var(--ui-muted); }
+.mealNutritionSources a { display: inline-flex; align-items: center; gap: 0.3rem; min-height: 44px; font-size: 0.875rem; font-weight: 600; color: var(--ui-accent); text-decoration: underline; text-underline-offset: 0.2em; }
+.mealNutritionMissing { margin-top: 0.5rem; font-size: 0.875rem; line-height: 1.7; color: var(--ui-muted); }
 .mealNutrition--empty .mealNutritionEnergy { color: var(--ui-muted); }
 @media (max-width: 430px) {
   .mealNutrition { padding: 1rem; }
@@ -508,33 +514,33 @@ input[type="checkbox"], input[type="radio"] { accent-color: var(--ui-accent); }
 .recommendationMealChoice { --meal-choice-bg: var(--ui-surface-muted); }
 .recommendationMealArt { display: block; width: 76px; height: 76px; flex-shrink: 0; }
 .recommendationMealLabel { font-weight: 700; }
-.recommendationMealPreview { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; width: 100%; min-height: 2.8em; color: var(--ui-muted); font-size: 0.8125rem; font-weight: 400; line-height: 1.4; }
-.recommendationMealRecorded { display: inline-flex; align-items: center; justify-content: center; gap: 0.15rem; color: var(--ui-accent); font-size: 0.6875rem; font-weight: 600; }
+.recommendationMealPreview { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; width: 100%; min-height: 2.8em; color: var(--ui-muted); font-size: 0.875rem; font-weight: 400; line-height: 1.4; }
+.recommendationMealRecorded { display: inline-flex; align-items: center; justify-content: center; gap: 0.15rem; color: var(--ui-accent); font-size: 0.875rem; font-weight: 600; }
 .mealDialogFooter { flex-shrink: 0; padding: 0.85rem 1.5rem 1.25rem; border-top: 1px solid var(--ui-border); }
 .mealDialogFooter .uiButton { width: 100%; }
 .recordWorkspace > div > .uiPageHeader h1 { font-size: 1.65rem; }
 .recordWorkspace > div > .uiPageHeader p { margin-top: 0.25rem; font-size: 0.875rem; }
 .recordCard { padding: 1.5rem; }
-.recordListHint { color: var(--ui-muted); font-size: 0.8125rem; line-height: 1.65; }
+.recordListHint { color: var(--ui-muted); font-size: 0.875rem; line-height: 1.65; }
 .foodRecordItem { border-bottom: 1px solid var(--ui-border); }
 .foodRecordRow { display: flex; align-items: center; gap: 0.5rem; min-height: 64px; }
 .foodRecordCheck { display: flex; align-items: center; flex: 1; min-width: 0; gap: 0.8rem; min-height: 64px; padding: 0.65rem 0; text-align: left; }
 .foodCheckBox { display: grid; place-items: center; width: 24px; height: 24px; flex-shrink: 0; border: 1.5px solid var(--ui-control-border); border-radius: 8px; color: var(--ui-on-primary); }
 .foodRecordCheck[aria-pressed="true"] .foodCheckBox { background: var(--ui-primary); border-color: var(--ui-primary); }
 .foodRecordName { min-width: 0; font-size: 1rem; font-weight: 550; line-height: 1.5; }
-.foodRecordName small { display: block; color: var(--ui-muted); font-size: 0.75rem; font-weight: 400; }
-.foodChangeButton { flex-shrink: 0; min-width: 44px; min-height: 44px; padding: 0.5rem; color: var(--ui-muted); font-size: 0.8125rem; text-decoration: underline; text-underline-offset: 4px; }
+.foodRecordName small { display: block; color: var(--ui-muted); font-size: 0.875rem; font-weight: 400; }
+.foodChangeButton { flex-shrink: 0; min-width: 44px; min-height: 44px; padding: 0.5rem; color: var(--ui-muted); font-size: 0.875rem; text-decoration: underline; text-underline-offset: 4px; }
 .foodChangeButton[aria-expanded="true"] { color: var(--ui-accent); }
 .foodChangePanel { margin-bottom: 0.75rem; padding: 1rem; border-radius: 12px; background: var(--ui-surface-muted); }
 .foodChangeOptions { display: flex; flex-wrap: wrap; gap: 0.5rem; margin-top: 0.75rem; }
-.foodChangeOptions .uiButton { white-space: normal; font-size: 0.8125rem; padding-inline: 0.7rem; }
-.foodSkipButton { margin-top: 0.5rem; padding: 0.5rem 0; color: var(--ui-muted); font-size: 0.8125rem; text-decoration: underline; text-underline-offset: 4px; }
-.recordBatchActions { color: var(--ui-muted); font-size: 0.8125rem; }
+.foodChangeOptions .uiButton { white-space: normal; font-size: 0.875rem; padding-inline: 0.7rem; }
+.foodSkipButton { margin-top: 0.5rem; padding: 0.5rem 0; color: var(--ui-muted); font-size: 0.875rem; text-decoration: underline; text-underline-offset: 4px; }
+.recordBatchActions { color: var(--ui-muted); font-size: 0.875rem; }
 .recordBatchActions summary { padding-block: 0.6rem; }
 .recordSaveBar { position: sticky; z-index: 20; bottom: 0.75rem; padding: 0.75rem 0; background: var(--ui-surface); }
 @media (max-width: 767px) {
   .recommendationMealArt { width: 62px; height: 62px; max-width: 100%; }
-  .recommendationMealPreview { font-size: 0.75rem; }
+  .recommendationMealPreview { font-size: 0.875rem; }
   .mealDialogFooter { padding: 0.75rem 1rem; }
   .recordCard { padding: 1rem; }
   .recordSaveBar { bottom: calc(72px + max(0px, env(safe-area-inset-bottom) - 8px)); }
@@ -549,10 +555,10 @@ input[type="checkbox"], input[type="radio"] { accent-color: var(--ui-accent); }
 .recordDateBar .uiIconButton { border-color: transparent; background: transparent; }
 .recordDateBar input { min-width: 0; width: 10rem; min-height: 44px; padding: 0.4rem 0.5rem; border: 1px solid var(--ui-border); border-radius: 10px; background: var(--ui-surface); color: var(--ui-ink); }
 .recordHistoryLinks { display: flex; justify-content: flex-end; margin-left: auto; }
-.recordHistoryLinks .uiButton { font-size: 0.8125rem; padding-inline: 0.65rem; }
+.recordHistoryLinks .uiButton { font-size: 0.875rem; padding-inline: 0.65rem; }
 .recordCardHeading { display: flex; align-items: center; justify-content: space-between; gap: 0.25rem; }
 .recordCardHeading h2 { font-size: 1rem; }
-.recordCardHeading .uiButton { font-size: 0.75rem; padding-inline: 0.25rem; }
+.recordCardHeading .uiButton { font-size: 0.875rem; padding-inline: 0.25rem; }
 @media (max-width: 430px) {
   .recordDateBar { width: 100%; }
   .recordDateBar input { flex: 1; width: 0; }
@@ -565,3 +571,27 @@ input[type="checkbox"], input[type="radio"] { accent-color: var(--ui-accent); }
 .foodAddDisclosure[open] { padding-bottom: 0.75rem; }
 .foodAddDisclosure[open] > summary { margin-bottom: 0.5rem; }
 .foodAddDisclosure .uiButton { padding-inline: 0.65rem; font-size: 0.875rem; }
+
+/* Health concerns applied to today's meals, one tap away from changing them. */
+.concernStrip {
+  display: flex; align-items: center; gap: 0.4rem; min-height: 48px;
+  margin: 0.75rem 0 1.25rem; color: var(--ui-accent); font-size: 1rem; font-weight: 650; line-height: 1.4;
+}
+.concernStrip > svg { flex-shrink: 0; }
+.concernChips { display: flex; flex-wrap: wrap; gap: 0.4rem; }
+.concernChip { display: inline-flex; align-items: center; gap: 0.3rem; padding: 0.35rem 0.6rem; border-radius: 8px; background: var(--ui-accent-soft); }
+.lowMedicine {
+  display: flex; align-items: center; gap: 0.9rem; min-height: 72px; margin-top: 1rem; padding: 0.9rem 1.1rem;
+  border-radius: 14px; background: var(--ui-warn-soft); color: var(--ui-warn-ink); font-size: 1.0625rem; line-height: 1.45;
+}
+.lowMedicine > span { display: grid; flex: 1; min-width: 0; }
+.lowMedicine strong { font-size: 1.125rem; font-weight: 750; }
+.lowMedicine svg { flex-shrink: 0; }
+.mealHighlights { display: grid; gap: 0.5rem; margin-bottom: 1.25rem; padding: 0.9rem 1rem; border-radius: 12px; background: var(--ui-accent-soft); }
+.mealHighlights > div { display: grid; grid-template-columns: minmax(5.5rem, auto) minmax(0, 1fr); gap: 0.75rem; font-size: 1rem; line-height: 1.5; }
+.mealHighlights dt { color: var(--ui-accent); font-weight: 700; }
+@media (min-width: 768px) and (max-width: 959px) {
+  .desktopNavigation { gap: 0; }
+  .desktopNavigation a { padding-inline: 0.65rem; }
+  .desktopNavigation svg { display: none; }
+}
