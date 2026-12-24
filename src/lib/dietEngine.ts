@@ -1,3 +1,5 @@
+import { CALCIUM_FOOD_PATTERN, detectHealthConcerns, type HealthConcernKey } from './healthConcerns.ts';
+
 export type StageType =
     | 'diagnosis'
     | 'chemo'
@@ -1637,6 +1639,10 @@ type MenuGuard = {
     ensureProtein?: boolean;
     ensureVegetables?: boolean;
     lessSugar?: boolean;
+    /** Fatty cuts, cheese and frying; lean meat and ordinary cooking oil stay. */
+    lessFat?: boolean;
+    /** Prefer steamed or seasoned dishes over stir-fried ones. */
+    lessOil?: boolean;
 };
 
 const COOKED_VEGETABLES = ['애호박볶음', '당근나물', '무나물', '배추찜', '단호박찜', '양배추찜', '가지나물', '청경채볶음'];
@@ -1651,6 +1657,8 @@ function foodConflictsWithGuard(food: string, guard: MenuGuard) {
     if (guard.diarrhea && /요거트|우유|치즈|생크림|미역|콩나물|숙주/.test(normalized)) return true;
     if (guard.avoidRaw && !/익힌|숙회/.test(normalized) && /육회|날달걀|날계란|생굴|생연어|생선회|사시미|회덮밥|광어회|연어회|참치회|초밥/.test(normalized)) return true;
     if (guard.lessSugar && !/무가당|무당|저당/.test(normalized) && /가당|설탕|시럽|콜라|탄산음료|케이크|사탕|초콜릿/.test(normalized)) return true;
+    if (guard.lessFat && /치즈|버터|크림|마요|삼겹살|갈비|베이컨|소시지|튀김|후라이드|치킨|돈가스|돈까스/.test(normalized)) return true;
+    if (guard.lessOil && /볶음|부침|튀김/.test(normalized)) return true;
     return false;
 }
 
@@ -1714,6 +1722,46 @@ function applyMenuGuard(plan: DayPlan, guard: MenuGuard) {
     if (JSON.stringify([snack.main, snack.soup, snack.sides]) !== beforeSnack) syncMealDetails(snack, 'snack');
 }
 
+const FIBER_RICE_TYPES = ['귀리밥', '보리밥', '잡곡밥', '렌틸콩밥'];
+const CALCIUM_SIDES = ['브로콜리찜', '청경채볶음', '담백한 두부무침', '데친브로콜리'];
+const CALCIUM_SNACKS = ['무가당 요거트', '그릭요거트', '오트밀요거트'];
+
+/** Soluble-fibre grains in place of other rice; soft or bland rice for symptoms is kept. */
+function applyFiberRice(plan: DayPlan) {
+    const dayIndex = calendarDayIndex(plan.date);
+    MAIN_SLOTS.forEach((slot, slotIndex) => {
+        const meal = plan[slot];
+        if (!meal.riceType || FIBER_RICE_TYPES.includes(meal.riceType) || /진밥|흰쌀밥|죽|미음/.test(meal.riceType)) return;
+        meal.riceType = FIBER_RICE_TYPES[positiveModulo(dayIndex + slotIndex, FIBER_RICE_TYPES.length)];
+        syncMealDetails(meal, slot);
+    });
+}
+
+/** One calcium food per meal and snack, only where the menu does not have one yet. */
+function applyCalciumFoods(plan: DayPlan, guard: MenuGuard) {
+    const dayIndex = calendarDayIndex(plan.date);
+    const pick = (pool: string[], offset: number, used: string[]) => {
+        const allowed = pool.filter((food) => !used.includes(food) && !foodConflictsWithGuard(food, guard));
+        return allowed[positiveModulo(dayIndex + offset, allowed.length)];
+    };
+    MAIN_SLOTS.forEach((slot, slotIndex) => {
+        const meal = plan[slot];
+        if ([meal.main, meal.soup, ...meal.sides].some((food) => CALCIUM_FOOD_PATTERN.test(food))) return;
+        const side = pick(CALCIUM_SIDES, slotIndex, meal.sides);
+        if (!side) return;
+        meal.sides = [...meal.sides.slice(0, Math.max(0, meal.sides.length - 1)), side];
+        syncMealDetails(meal, slot);
+    });
+    const snack = plan.snack;
+    if ([snack.main, snack.soup, ...snack.sides].some((food) => CALCIUM_FOOD_PATTERN.test(food))) return;
+    const snackMain = pick(CALCIUM_SNACKS, 0, snack.sides);
+    if (!snackMain) return;
+    // Keep the scheduled fruit, vegetable or nuts beside the added yogurt.
+    snack.sides = [snack.main || snack.sides[0]].filter(Boolean);
+    snack.main = snackMain;
+    syncMealDetails(snack, 'snack');
+}
+
 export function optimizePlanByUserContext(plan: DayPlan, context: UserDietContext) {
     const optimized = clonePlan(plan);
     const notes: string[] = [];
@@ -1748,16 +1796,27 @@ export function optimizePlanByUserContext(plan: DayPlan, context: UserDietContex
     const nausea = hasSignal(['메스꺼움', '오심']);
     const diarrhea = hasSignal(['설사', '묽은변', '장염']);
     const activeTreatment = context.activeStageStatus === 'active' && ['chemo', 'chemo_2nd', 'radiation', 'immunotherapy'].includes(context.activeStageType ?? 'other');
+    const concerns = detectHealthConcerns(context.additionalConditions);
+    const lipid = concerns.has('cholesterol') || concerns.has('triglyceride');
     const guard: MenuGuard = {
-        lowSalt: hasCondition(['고혈압', 'I10']) || hasPattern('highSodiumDays'),
-        bland: nausea || diarrhea || hasPattern('spicyHeavyDays') || hasCondition(['고지혈증', '콜레스테롤', '지방간', '간염', 'E78', 'K76', 'K75']),
+        lowSalt: concerns.has('blood_pressure') || hasPattern('highSodiumDays'),
+        bland: nausea || diarrhea || hasPattern('spicyHeavyDays') || lipid || concerns.has('body_fat') || hasCondition(['지방간', '간염', 'K76', 'K75']),
         soft, soreMouth, diarrhea,
         avoidRaw: activeTreatment || cancerProfile === '혈액암',
-        ensureProtein: hasPattern('lowProteinDays'),
-        ensureVegetables: hasPattern('lowVegetableDays'),
-        lessSugar: hasPattern('highFlourSugarDays'),
+        ensureProtein: hasPattern('lowProteinDays') || concerns.has('bone') || concerns.has('body_fat'),
+        ensureVegetables: hasPattern('lowVegetableDays') || concerns.has('body_fat') || concerns.has('blood_sugar'),
+        lessSugar: hasPattern('highFlourSugarDays') || ['blood_sugar', 'triglyceride', 'fatty_liver', 'body_fat'].some((key) => concerns.has(key as HealthConcernKey)),
+        lessFat: lipid || concerns.has('body_fat') || concerns.has('fatty_liver'),
+        lessOil: concerns.has('body_fat') || concerns.has('fatty_liver'),
     };
     applyMenuGuard(optimized, guard);
+    if (concerns.has('cholesterol')) applyFiberRice(optimized);
+    if (concerns.has('bone')) applyCalciumFoods(optimized, guard);
+    if (concerns.has('bone')) addNote('뼈 건강을 위해 끼니마다 칼슘·단백질 음식을 챙겼어요.');
+    if (concerns.has('cholesterol')) addNote('콜레스테롤을 생각해 귀리·보리·잡곡밥과 기름이 적은 메뉴로 골랐어요.');
+    if (concerns.has('body_fat')) addNote('체지방 관리를 위해 볶음 대신 찜과 나물로 바꿨어요. 치료 중이라 먹는 양은 줄이지 않았어요.');
+    if (concerns.has('triglyceride')) addNote('중성지방을 생각해 단 음식과 기름진 음식을 뺐어요.');
+    if (concerns.has('blood_sugar')) addNote('혈당을 생각해 단 음식을 빼고 끼니마다 채소를 넣었어요.');
     if (guard.lowSalt) addNote('짠 메뉴가 포함된 경우 담백한 메뉴로 바꾸고, 국물과 양념의 양은 조절해 주세요.');
     if (guard.bland) addNote('기름지거나 자극적인 메뉴가 포함된 경우 담백한 조리로 바꿨어요.');
     if (soft) addNote('구강·씹기 불편에 맞춰 거칠거나 자극적인 메뉴를 부드러운 선택지로 바꿨어요.');
@@ -1766,7 +1825,7 @@ export function optimizePlanByUserContext(plan: DayPlan, context: UserDietContex
     if (hasSignal(['연하곤란', '삼키기어려움'])) addNote('삼키기 어렵다면 음식의 질감과 음료의 점도를 의료진에게 확인해 주세요. 일반 죽이나 맑은 국도 맞지 않을 수 있어요.');
     if (hasSignal(['식욕저하', '식욕부진']) || hasPattern('skippedMealDays')) addNote('식사량이 줄었다면 먹을 수 있는 메뉴를 소량씩 자주 드시고, 체중 변화를 의료진과 확인해 주세요.');
     if (hasSignal(['변비'])) addNote('변비가 있을 때는 수분·섬유소 섭취를 현재 치료와 장 상태에 맞춰 의료진과 확인해 주세요.');
-    if (guard.ensureProtein || guard.ensureVegetables) addNote('최근 기록에 단백질·채소 식품 이름이 빠진 날이 있어요. 기록을 확인하고, 이미 포함된 메뉴는 다양하게 유지해요.');
+    if (hasPattern('lowProteinDays') || hasPattern('lowVegetableDays')) addNote('최근 기록에 단백질·채소 식품 이름이 빠진 날이 있어요. 기록을 확인하고, 이미 포함된 메뉴는 다양하게 유지해요.');
     if (guard.avoidRaw) addNote('고기·생선·달걀은 속까지 익히고, 식품 위생과 개인별 생식 제한 지침을 따라 주세요.');
     if ((context.medicationSchedules ?? []).some((item) => item.name.trim())) addNote('약과 식사의 간격은 처방받은 복용 안내를 따라 주세요. 복용 시간만으로 메뉴를 바꾸지는 않아요.');
     return { plan: optimized, notes };

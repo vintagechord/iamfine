@@ -156,13 +156,24 @@ test('cancer type, age, stage and common medications preserve already suitable m
         { context: { cancerType: '위암' }, medications: [] },
         { context: { age: 72, heightCm: 160, weightKg: 45 }, medications: [] },
         { context: { activeStageType: 'chemo', activeStageStatus: 'active', activeStageOrder: 3 }, medications: ['덱사메타손'] },
-        { context: { additionalConditions: [{ name: '고혈압' }, { name: '고지혈증' }] }, medications: ['와파린'] },
+        { context: { additionalConditions: [{ name: '고혈압' }] }, medications: ['와파린'] },
     ];
     for (const { context, medications } of profiles) {
         for (const base of generateMonthPlans(2026, 8, 'other', 70)) {
             const updated = optimizePlanByUserContext(optimizePlanByMedications(base, medications).plan, context).plan;
             assert.deepEqual(menuNames(updated), menuNames(base));
         }
+    }
+});
+
+test('high cholesterol changes only the rice and cheese snacks of already suitable dishes', () => {
+    for (const base of generateMonthPlans(2026, 8, 'other', 70)) {
+        const { plan } = optimizePlanByUserContext(base, { additionalConditions: [{ name: '고지혈증' }] });
+        for (const slot of mains) {
+            assert.deepEqual([plan[slot].main, plan[slot].soup, plan[slot].sides], [base[slot].main, base[slot].soup, base[slot].sides]);
+            assert.equal(Boolean(plan[slot].riceType), Boolean(base[slot].riceType));
+        }
+        if (!menuNames({ ...base, breakfast: base.snack, lunch: base.snack, dinner: base.snack }).some((name) => name.includes('치즈'))) assert.deepEqual(plan.snack, base.snack);
     }
 });
 
