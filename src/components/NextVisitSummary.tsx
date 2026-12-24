@@ -4,7 +4,7 @@ import Link from 'next/link';
 import { CalendarClock, ChevronRight } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import { getAuthSessionUser, hasSupabaseEnv, supabase } from '@/lib/supabaseClient';
-import { formatVisitScheduleDate, formatVisitScheduleDday, formatVisitScheduleTime, getUpcomingVisit, getVisitScheduleKey, hasSavedVisitSchedules, parseVisitScheduleCache, resolveVisitSchedules, type VisitScheduleItem } from '@/lib/visitSchedules';
+import { formatVisitCountdown, formatVisitScheduleDate, formatVisitScheduleTime, getUpcomingVisit, getVisitScheduleKey, hasSavedVisitSchedules, parseVisitScheduleCache, resolveVisitSchedules, type VisitScheduleItem } from '@/lib/visitSchedules';
 
 export default function NextVisitSummary() {
     const [visits, setVisits] = useState<VisitScheduleItem[]>([]);
@@ -87,11 +87,11 @@ export default function NextVisitSummary() {
 
     const upcoming = getUpcomingVisit(visits, now);
     return (
-        <Link href="/more#visit-schedules" className="nextVisitSummary" aria-label="다음 병원 진료 일정 확인 및 관리">
+        <Link href="/schedule" className="nextVisitSummary" aria-label="다음 병원 진료 일정 확인 및 관리">
             <span className="nextVisitSummary__label"><CalendarClock size={16} aria-hidden="true" /> 다음 병원 진료</span>
             {!ready ? <span className="nextVisitSummary__empty" role="status">일정 확인 중…</span> : upcoming ? (
                 <>
-                    <span className="nextVisitSummary__date">{formatVisitScheduleDate(upcoming.visitDate)} <span className="nextVisitSummary__dday">{formatVisitScheduleDday(upcoming.visitDate, now)}</span></span>
+                    <span className="nextVisitSummary__date">{formatVisitScheduleDate(upcoming.visitDate)} <span className="nextVisitSummary__dday">{formatVisitCountdown(upcoming.visitDate, now)}</span></span>
                     <span className="nextVisitSummary__details">
                         <span className="nextVisitSummary__time">{formatVisitScheduleTime(upcoming.visitTime)}</span>
                         {upcoming.hospitalName && <span className="nextVisitSummary__hospital" title={upcoming.hospitalName}>{upcoming.hospitalName}</span>}
