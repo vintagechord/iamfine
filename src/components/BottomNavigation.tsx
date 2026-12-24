@@ -2,26 +2,31 @@
 
 import Link from 'next/link';
 import { usePathname, useSearchParams } from 'next/navigation';
-import { Ellipsis, NotebookPen, Utensils } from 'lucide-react';
+import { CalendarDays, Ellipsis, NotebookPen, Pill, Utensils } from 'lucide-react';
 
 const ITEMS = [
-    { href: '/diet', label: '오늘의 식단', icon: Utensils, key: 'diet' },
-    { href: '/diet?view=record', label: '식사 기록', icon: NotebookPen, key: 'record' },
+    { href: '/diet', label: '식단', icon: Utensils, key: 'diet' },
+    { href: '/diet?view=record', label: '기록', icon: NotebookPen, key: 'record' },
+    { href: '/schedule', label: '진료', icon: CalendarDays, key: 'schedule' },
+    { href: '/medicine', label: '약', icon: Pill, key: 'medicine' },
     { href: '/more', label: '더보기', icon: Ellipsis, key: 'more' },
 ];
 
+function activeKey(pathname: string, view: string | null) {
+    if ((pathname === '/diet' && view === 'record') || pathname.startsWith('/diet/')) return 'record';
+    if (pathname === '/' || pathname === '/diet') return 'diet';
+    if (pathname === '/schedule' || pathname === '/medicine') return pathname.slice(1);
+    return pathname === '/auth' ? '' : 'more';
+}
+
 export default function BottomNavigation({ placement = 'mobile' }: { placement?: 'mobile' | 'desktop' }) {
-    const pathname = usePathname();
-    const searchParams = useSearchParams();
-    const active = (pathname === '/diet' && searchParams.get('view') === 'record') || pathname.startsWith('/diet/')
-        ? 'record'
-        : pathname === '/' || pathname === '/diet' ? 'diet' : pathname === '/auth' ? '' : 'more';
+    const active = activeKey(usePathname(), useSearchParams().get('view'));
 
     return (
         <nav className={placement === 'desktop' ? 'desktopNavigation' : 'bottomNavigation'} aria-label="주요 메뉴">
             {ITEMS.map(({ href, label, icon: Icon, key }) => (
                 <Link key={key} href={href} aria-current={active === key ? 'page' : undefined}>
-                    <Icon size={placement === 'desktop' ? 18 : 22} strokeWidth={active === key ? 2 : 1.7} aria-hidden="true" />
+                    <Icon size={placement === 'desktop' ? 18 : 25} strokeWidth={active === key ? 2.1 : 1.7} aria-hidden="true" />
                     <span>{label}</span>
                 </Link>
             ))}
