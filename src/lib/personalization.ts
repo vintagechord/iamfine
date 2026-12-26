@@ -46,6 +46,21 @@ export function parseFoodPersonalization(raw: unknown): FoodPersonalization {
     };
 }
 
+/** One entry per choice, so that saving changes only what was tapped here. */
+export function foodChoices({ symptoms, texture, avoidedIngredients }: FoodPersonalization): Record<string, string | boolean> {
+    const chosen: string[] = [...symptoms, ...avoidedIngredients];
+    return {
+        texture,
+        ...Object.fromEntries([...EATING_SYMPTOM_OPTIONS, ...AVOIDED_INGREDIENT_OPTIONS].map(({ value }) => [value, chosen.includes(value)])),
+    };
+}
+
+export function withFoodChoices(personalization: FoodPersonalization, changed: Partial<ReturnType<typeof foodChoices>>): FoodPersonalization {
+    const { texture, ...picks } = { ...foodChoices(personalization), ...changed };
+    const chosen = Object.keys(picks).filter((value) => picks[value]);
+    return parseFoodPersonalization({ ...personalization, texture, symptoms: chosen, avoidedIngredients: chosen });
+}
+
 export function readFoodPersonalization(metadata: unknown): FoodPersonalization {
     if (!metadata || typeof metadata !== 'object' || Array.isArray(metadata)) {
         return parseFoodPersonalization(null);
@@ -58,10 +73,10 @@ export function readFoodPersonalization(metadata: unknown): FoodPersonalization 
 }
 
 const INGREDIENT_KEYWORDS: Record<AvoidedIngredient, string[]> = {
-    dairy: ['우유', '유제품', '요거트', '요구르트', '치즈', '버터', '크림', '라떼', '아이스크림', '분유', '유청', '그라탕', '밀크'],
-    egg: ['달걀', '계란', '에그', '지단', '오믈렛', '오므라이스', '마요', '커스터드'],
+    dairy: ['우유', '유제품', '요거트', '요구르트', '치즈', '버터', '크림', '라떼', '아이스크림', '분유', '유청', '그라탕', '밀크', '피자', '스크램블'],
+    egg: ['달걀', '계란', '에그', '지단', '오믈렛', '오므라이스', '마요', '커스터드', '두부스테이크', '잔치국수'],
     soy: ['콩', '두부', '두유', '된장', '청국장', '간장', '고추장', '춘장', '유부', '낫토', '미소'],
-    wheat: ['밀', '빵', '면', '국수', '파스타', '스파게티', '수제비', '만두', '피자', '샌드위치', '햄버거', '토스트', '크래커', '쿠키', '케이크', '과자', '튀김', '돈가스', '돈까스', '전병', '부침', '팬케이크', '우동', '라멘', '짜장', '카레', '간장', '고추장'],
+    wheat: ['밀', '빵', '면', '국수', '파스타', '스파게티', '수제비', '만두', '피자', '샌드위치', '햄버거', '토스트', '크래커', '쿠키', '케이크', '과자', '튀김', '돈가스', '돈까스', '전병', '부침', '팬케이크', '우동', '라멘', '짜장', '카레', '간장', '고추장', '치킨', '두부스테이크', '두부볼'],
     nuts: ['견과', '땅콩', '아몬드', '호두', '잣', '캐슈', '피스타치오', '헤이즐넛', '피칸', '마카다미아'],
     fish: ['생선', '연어', '고등어', '흰살', '참치', '멸치', '가자미', '삼치', '갈치', '대구', '조기', '명태', '황태', '동태', '북어', '꽁치', '장어', '어묵', '액젓', '젓갈', '가쓰오', '굴비', '임연수', '코다리', '아귀', '광어', '우럭', '도미', '농어', '추어'],
     shellfish: ['새우', '조개', '바지락', '홍합', '전복', '가리비', '꼬막', '랍스터', '해물', '꽃게', '대게', '게살', '게장', '게맛살', '크랩', '굴국', '굴밥', '굴전', '굴찜', '굴소스', '굴죽', '석화', '대하'],
@@ -71,7 +86,8 @@ const INGREDIENT_KEYWORDS: Record<AvoidedIngredient, string[]> = {
 // Menu-name screening supports preference matching, not allergy certification.
 // Hidden ingredients, sauces, and cross-contact still require an ingredient check.
 export function matchesAvoidedIngredient(name: string, avoided: AvoidedIngredient[]) {
-    const normalized = name.toLowerCase().replace(/\s+/g, '');
+    // Cooking steps are screened too, and "표면" (surface) is not a noodle.
+    const normalized = name.toLowerCase().replace(/\s+/g, '').replace(/표면/g, '');
     return avoided.some((ingredient) => INGREDIENT_KEYWORDS[ingredient]?.some((keyword) => normalized.includes(keyword)));
 }
 
@@ -86,10 +102,14 @@ export function describeFoodPersonalization(settings: FoodPersonalization): stri
 
 type ClinicalDietContext = Pick<UserDietContext, 'additionalConditions' | 'cancerType'>;
 
+// Mental, adrenal and growth disorders spell out "신장" without being kidney disease.
+const KIDNEY_LOOKALIKE_NAMES = /[정부심전]신장애|저신장|adrenal/gi;
+
 export function hasRenalDietRestrictions(context?: ClinicalDietContext) {
-    return /신장|신세포|신우|kidney|renal/i.test(context?.cancerType ?? '')
+    return /신장|콩팥|신세포|신우|kidney|renal/i.test(context?.cancerType ?? '')
         || (context?.additionalConditions ?? []).some((condition) =>
-            /신장|콩팥|투석|고칼륨|renal|kidney|dialysis|hyperkal/i.test(condition.name)
+            /신장|신부전|콩팥|투석|고칼륨|renal|kidney|dialysis|hyperkal|ckd/i.test(
+                condition.name.replace(/\s+/g, '').replace(KIDNEY_LOOKALIKE_NAMES, ' '))
             || /^(N0[0-8]|N1[7-9]|Z49|Z99\.?2|E87\.?5)/i.test(condition.code ?? '')
         );
 }
@@ -137,6 +157,9 @@ function menuKey(name: string) {
 function mainIncludesGrain(name: string) {
     return /죽|미음|덮밥|볶음밥|비빔밥|국밥|초밥|김밥|주먹밥|국수|우동|파스타|리소토|피자|샌드위치/.test(name);
 }
+
+/** The kinds of food a person can ask for by name. */
+const MEAT_OR_FISH = [/닭|치킨|소고기|돼지|오리/, /생선|연어|고등어|대구|새우|오징어/];
 
 function dateSequence(dateKey: string) {
     const parts = /^(\d{4})-(\d{2})-(\d{2})$/.exec(dateKey);
@@ -198,6 +221,8 @@ export function applyFoodPersonalization(plan: DayPlan, settings: FoodPersonaliz
     const primaryMains = soft ? SOFT_MAINS : MILD_MAINS;
     const mainOptions = [...primaryMains, ...SOFT_MAIN_FALLBACKS];
     const replacementMains = available(primaryMains).length > 0 ? primaryMains : SOFT_MAIN_FALLBACKS;
+    // Rice served at another meal that day already follows the health cards.
+    const plainRice = soft ? '진밥' : available(slots.map((slot) => plan[slot].riceType)).find((name) => name.trim()) ?? '쌀밥';
 
     slots.forEach((slot, index) => {
         const original = plan[slot];
@@ -209,13 +234,21 @@ export function applyFoodPersonalization(plan: DayPlan, settings: FoodPersonaliz
             || (symptomMeal && (!compatible(meal.main, mainOptions) || usedMains.has(menuKey(meal.main))))
             || (symptomSnack && (!compatible(meal.main, GENTLE_SNACKS) || usedMains.has(menuKey(meal.main))));
         if (needsMainChange) {
-            meal.main = choose(slot === 'snack' ? GENTLE_SNACKS : replacementMains, '부드러운 감자찜', offset, usedMains);
+            const taken = new Set([...usedMains, ...slots.slice(index + 1).map((later) => menuKey(plan[later].main))]);
+            const kind = MEAT_OR_FISH.find((pattern) => pattern.test(meal.main));
+            // Chicken or fish whose texture did not fit gives way to a gentler dish of the same kind first.
+            const sameKind = available(replacementMains).filter((name) => kind?.test(name) && !taken.has(menuKey(name)));
+            meal.main = slot === 'snack' ? choose(GENTLE_SNACKS, '부드러운 감자찜', offset, usedMains)
+                // This short list moves on by one each round, or every Monday would get the same dish.
+                : sameKind.length > 0 ? choose(sameKind, '', offset + Math.floor(offset / sameKind.length))
+                : choose(replacementMains, '부드러운 감자찜', offset, taken);
         }
         usedMains.add(menuKey(meal.main));
+        const mainOnly = new Set([menuKey(meal.main)]);
         if (symptomMeal) {
             if (soft && !mainIncludesGrain(meal.main) && !compatible(meal.riceType, ['진밥', '흰죽', '쌀죽', '쌀미음', '부드러운 죽'])) meal.riceType = '진밥';
             if (!compatible(meal.soup, GENTLE_SOUPS)) meal.soup = choose(GENTLE_SOUPS, '맑은 채소국', offset * 3);
-            const usedSides = new Set<string>();
+            const usedSides = new Set(mainOnly);
             meal.sides = meal.sides.map((name, sideIndex) => {
                 const next = compatible(name, SOFT_SIDES) && !matchesAvoidedIngredient(name, avoided) && !usedSides.has(menuKey(name))
                     ? name : choose(SOFT_SIDES, '부드럽게 익힌 당근', offset + sideIndex * 5, usedSides);
@@ -226,16 +259,19 @@ export function applyFoodPersonalization(plan: DayPlan, settings: FoodPersonaliz
         if (symptomSnack) {
             meal.soup = '물';
             meal.sides = meal.sides.length > 0 ? meal.sides.map((name, sideIndex) =>
-                compatible(name, GENTLE_SNACK_SIDES) ? name : choose(GENTLE_SNACK_SIDES, '으깬 바나나', offset + sideIndex)
-            ) : [choose(GENTLE_SNACK_SIDES, '으깬 바나나', offset)];
+                compatible(name, GENTLE_SNACK_SIDES) ? name : choose(GENTLE_SNACK_SIDES, '으깬 바나나', offset + sideIndex, mainOnly)
+            ) : [choose(GENTLE_SNACK_SIDES, '으깬 바나나', offset, mainOnly)];
         }
-        if (matchesAvoidedIngredient(meal.riceType, avoided)) meal.riceType = soft ? '진밥' : '쌀밥';
+        if (matchesAvoidedIngredient(meal.riceType, avoided)) meal.riceType = plainRice;
         if (matchesAvoidedIngredient(meal.soup, avoided)) meal.soup = slot === 'snack' ? '물' : choose(GENTLE_SOUPS, '맑은 채소국', offset * 3);
         meal.sides = Array.from(new Set(meal.sides.map((name, sideIndex) => matchesAvoidedIngredient(name, avoided)
-            ? choose(slot === 'snack' ? GENTLE_SNACK_SIDES : SOFT_SIDES, '부드럽게 익힌 당근', offset + sideIndex) : name)));
+            ? choose(slot === 'snack' ? GENTLE_SNACK_SIDES : SOFT_SIDES, '부드럽게 익힌 당근', offset + sideIndex, mainOnly) : name)))
+            .filter((name) => !mainOnly.has(menuKey(name)));
         // Run after ingredient replacements so porridge/noodle mains cannot
         // regain a separate rice dish through the soft-food or exclusion rules.
         if (slot !== 'snack' && mainIncludesGrain(meal.main)) meal.riceType = '';
+        // The dish that was replaced may have been the rice bowl or noodles itself.
+        else if (slot !== 'snack' && !meal.riceType.trim()) meal.riceType = plainRice;
 
         const menuChanged = meal.riceType !== original.riceType || meal.main !== original.main
             || meal.soup !== original.soup || meal.sides.join('|') !== original.sides.join('|');

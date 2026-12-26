@@ -4,7 +4,7 @@ import type { AdditionalCondition } from './additionalConditions';
 import type { DayPlan, UserDietContext } from './dietEngine';
 
 const { HEALTH_CONCERNS, CALCIUM_FOOD_PATTERN, describeCondition, detectHealthConcerns, mealConcernHighlights, otherConditions, setHealthConcern } = await import(new URL('./healthConcerns.ts', import.meta.url).href) as typeof import('./healthConcerns');
-const { generatePlanForDate, optimizePlanByUserContext } = await import(new URL('./dietEngine.ts', import.meta.url).href) as typeof import('./dietEngine');
+const { generatePlanForDate, notesKeptByPlan, optimizePlanByUserContext } = await import(new URL('./dietEngine.ts', import.meta.url).href) as typeof import('./dietEngine');
 const { applyFoodPersonalization, hasRenalDietRestrictions, matchesAvoidedIngredient, parseFoodPersonalization } = await import(new URL('./personalization.ts', import.meta.url).href) as typeof import('./personalization');
 const { estimateMealNutrition } = await import(new URL('./mealNutrition.ts', import.meta.url).href) as typeof import('./mealNutrition');
 const { parseAdditionalConditionsFromUnknown } = await import(new URL('./additionalConditions.ts', import.meta.url).href) as typeof import('./additionalConditions');
@@ -38,6 +38,55 @@ test('conditions found by search light up the same card and leave unrelated ones
     assert.deepEqual(setHealthConcern(conditions, 'bone', false, now).map((item) => item.name), ['고지혈증', '감기']);
     assert.deepEqual([...detectHealthConcerns([searched('순수 고글리세라이드혈증', 'E78.1')])], ['triglyceride']);
     assert.equal(describeCondition(conditions[0]), '고지혈증(E78.5)');
+});
+
+test('a card tapped off by mistake gives the searched diagnosis back', () => {
+    const diagnosis = searched('상세불명의 당뇨병', 'E14.9');
+    const off = setHealthConcern([diagnosis], 'blood_sugar', false, now);
+    assert.deepEqual(off, []);
+    assert.deepEqual(setHealthConcern(off, 'blood_sugar', true, now, [diagnosis]), [diagnosis]);
+    assert.deepEqual(setHealthConcern(off, 'bone', true, now, [diagnosis]), setHealthConcern([], 'bone', true, now));
+
+    // This diagnosis also means the kidneys, whose card stands in for it only while it is off.
+    const kidneyToo = searched('신장합병증을 동반한 2형 당뇨병', 'E11.2');
+    const offAndOn = (before: AdditionalCondition[]) => setHealthConcern(setHealthConcern(before, 'blood_sugar', false, now), 'blood_sugar', true, now, before);
+    assert.deepEqual(offAndOn([kidneyToo]), [kidneyToo]);
+    assert.deepEqual(offAndOn([kidneyToo, ...tapped('kidney')]).map(({ code }) => code).sort(), ['E11.2', 'care:kidney']);
+});
+
+test('turning one card off keeps what else its diagnosis meant, above all the kidney hold', () => {
+    const cases = [
+        ['신장합병증을 동반한 2형 당뇨병', 'E11.2', 'blood_sugar', 'kidney'],
+        ['고혈압성 신장병', 'I12.9', 'blood_pressure', 'kidney'],
+        ['신부전을 동반한 고혈압성 신장병', 'I12.0', 'blood_pressure', 'kidney'],
+        ['신부전을 동반한 고혈압성 신장병', 'I12.0', 'kidney', 'blood_pressure'],
+    ] as const;
+    for (const [name, code, key, kept] of cases) {
+        const off = setHealthConcern([searched(name, code)], key, false, now);
+        assert.deepEqual([...detectHealthConcerns(off)], [kept], `${name} ${key}`);
+        assert.equal(hasRenalDietRestrictions({ additionalConditions: off }), kept === 'kidney', name);
+        assert.deepEqual(setHealthConcern(off, kept, false, now), []);
+    }
+});
+
+test('illnesses that only sound alike do not light up a card, and turning the card off keeps them', () => {
+    const lookalikes = [
+        searched('상세불명의 저혈당', 'E16.2'), searched('원발성 폐고혈압', 'I27.0'), searched('폐동맥 고혈압', 'I27.2'),
+        searched('문맥고혈압', 'K76.6'), searched('양성 두개내고혈압', 'G93.2'), searched('비만세포증', 'D47.0'),
+        searched('비당뇨성 저혈당 혼수', 'E15'),
+    ];
+    assert.deepEqual([...detectHealthConcerns(lookalikes)], []);
+    assert.deepEqual(otherConditions(lookalikes), lookalikes);
+    for (const key of ['blood_sugar', 'blood_pressure', 'body_fat'] as const) {
+        const on = setHealthConcern(lookalikes, key, true, now);
+        assert.equal(on.length, lookalikes.length + 1, key);
+        assert.deepEqual(setHealthConcern(on, key, false, now), lookalikes, key);
+    }
+    assert.deepEqual([...detectHealthConcerns([searched('당뇨병성 저혈당 혼수', 'E10.0')])], ['blood_sugar']);
+    assert.deepEqual([...detectHealthConcerns([{ name: '당뇨병, 저혈당 동반' }])], ['blood_sugar']);
+    assert.deepEqual([...detectHealthConcerns([{ name: '저혈당을 동반한 2형 당뇨병' }])], ['blood_sugar']);
+    assert.deepEqual([...detectHealthConcerns([{ name: '폐고혈압 및 본태성 고혈압' }])], ['blood_pressure']);
+    assert.deepEqual([...detectHealthConcerns([{ name: '고혈압' }, { name: '임신성 고혈압' }])], ['blood_pressure']);
 });
 
 test('bone care puts a calcium food in every meal and snack without losing variety', () => {
@@ -113,4 +162,35 @@ test('meal highlights only name dishes that are really in the meal', () => {
             for (const item of highlights) for (const food of item.foods) assert.ok(names(plan, slot).includes(food));
         }
     }
+});
+
+test('a health note is shown only while the finished meals still keep its promise', () => {
+    const promise = { bone: /끼니마다 칼슘/, cholesterol: /귀리·보리·잡곡밥/ };
+    const kept = { bone: 0, cholesterol: 0 };
+    for (const key of ['bone', 'cholesterol'] as const) {
+        for (const settings of [{}, { texture: 'soft' }, { symptoms: ['nausea'] }]) {
+            for (const date of days) {
+                const adjusted = planFor(date, tapped(key));
+                const { plan } = applyFoodPersonalization(adjusted.plan, parseFoodPersonalization(settings), { additionalConditions: tapped(key) });
+                const isTrue = key === 'bone'
+                    ? mains.every((slot) => names(plan, slot).some((name) => CALCIUM_FOOD_PATTERN.test(name)))
+                    : mains.some((slot) => /귀리|보리|잡곡|렌틸/.test(plan[slot].riceType));
+                const notes = notesKeptByPlan(adjusted.notes, plan);
+                assert.equal(notes.some((note) => promise[key].test(note)), isTrue, `${key} ${JSON.stringify(settings)} ${date}`);
+                assert.deepEqual(notes, adjusted.notes.filter((note) => isTrue || !promise[key].test(note)));
+                if (isTrue) kept[key] += 1;
+            }
+        }
+        assert.ok(kept[key] >= days.length && kept[key] < days.length * 3, `${key} ${kept[key]}`);
+    }
+});
+
+test('a card that was switched off stays off when another card of the same diagnosis comes back on', () => {
+    const both = searched('신부전을 동반한 고혈압성 신장병', 'I12.0');
+    const removed = [both];
+    const withoutKidney = setHealthConcern([both], 'kidney', false, now, removed);
+    assert.deepEqual([...detectHealthConcerns(withoutKidney)], ['blood_pressure']);
+    removed.push(...withoutKidney);
+    const none = setHealthConcern(withoutKidney, 'blood_pressure', false, now, removed);
+    assert.deepEqual([...detectHealthConcerns(setHealthConcern(none, 'blood_pressure', true, now, removed))], ['blood_pressure']);
 });

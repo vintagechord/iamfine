@@ -1,4 +1,5 @@
 import type { AdditionalCondition } from './additionalConditions';
+import { hasRenalDietRestrictions } from './personalization.ts';
 
 export type HealthConcernKey =
     | 'bone'
@@ -73,10 +74,14 @@ export const HEALTH_CONCERNS: readonly HealthConcern[] = [
     },
 ];
 
+/** Names that contain a card's word but mean the opposite or an unrelated illness. */
+const LOOKALIKE_NAMES = /비당뇨|저혈당|저콜레스테롤|(?:폐|폐동맥|문맥|두개내|눈)성?고혈압|비만세포/g;
+
 function matchesConcern(condition: ConditionLike, concern: HealthConcern) {
     const code = (condition.code ?? '').trim();
     if (code.startsWith(TAPPED_CODE_PREFIX)) return code === `${TAPPED_CODE_PREFIX}${concern.key}`;
-    return concern.codePattern.test(code) || concern.namePattern.test(condition.name.replace(/\s+/g, ''));
+    return concern.codePattern.test(code)
+        || concern.namePattern.test(condition.name.replace(/\s+/g, '').replace(LOOKALIKE_NAMES, ' '));
 }
 
 /** Conditions added by search and by tapping share one meaning on every meal screen. */
@@ -86,23 +91,43 @@ export function detectHealthConcerns(conditions: readonly ConditionLike[] = []):
         .map((concern) => concern.key));
 }
 
+function includesConcern(conditions: readonly AdditionalCondition[], concern: HealthConcern) {
+    return conditions.some((condition) => matchesConcern(condition, concern))
+        || (concern.key === 'kidney' && hasRenalDietRestrictions({ additionalConditions: [...conditions] }));
+}
+
+/** `removedBefore` holds what cards took out earlier, so tapping a card again gives the searched diagnosis back. */
 export function setHealthConcern(
     conditions: readonly AdditionalCondition[],
     key: HealthConcernKey,
     selected: boolean,
     now = new Date(),
+    removedBefore: readonly AdditionalCondition[] = [],
 ): AdditionalCondition[] {
     const concern = HEALTH_CONCERNS.find((item) => item.key === key);
     if (!concern) return [...conditions];
-    if (!selected) return conditions.filter((condition) => !matchesConcern(condition, concern));
-    if (conditions.some((condition) => matchesConcern(condition, concern))) return [...conditions];
-    return [...conditions, {
-        id: `care-${key}`,
-        name: concern.conditionName,
-        code: `${TAPPED_CODE_PREFIX}${key}`,
+    const tapped = (item: HealthConcern): AdditionalCondition => ({
+        id: `care-${item.key}`,
+        name: item.conditionName,
+        code: `${TAPPED_CODE_PREFIX}${item.key}`,
         category: TAPPED_CATEGORY,
         addedAt: now.toISOString(),
-    }];
+    });
+    if (!selected) {
+        const rest = conditions.filter((condition) => !matchesConcern(condition, concern));
+        // One diagnosis can mean several things, such as 신장합병증을 동반한 당뇨병. The others stay on.
+        const others = HEALTH_CONCERNS.filter((item) => item.key !== key && includesConcern(conditions, item) && !includesConcern(rest, item));
+        return [...rest, ...others.map(tapped)];
+    }
+    if (conditions.some((condition) => matchesConcern(condition, concern))) return [...conditions];
+    // Not a diagnosis that would also switch on a card the person has switched off since.
+    const returned = removedBefore.filter((condition) => matchesConcern(condition, concern)
+        && HEALTH_CONCERNS.every((item) => item.key === key || !includesConcern([condition], item) || includesConcern(conditions, item)));
+    if (returned.length === 0) return [...conditions, tapped(concern)];
+    // The cards that stood in for its other meanings go again, unless they were on before.
+    const isStandIn = (condition: AdditionalCondition) => !removedBefore.some((item) => item.id === condition.id)
+        && HEALTH_CONCERNS.some((item) => condition.id === `care-${item.key}` && includesConcern(returned, item));
+    return [...conditions.filter((condition) => !isStandIn(condition)), ...returned];
 }
 
 /** Conditions that no card represents; these stay visible and removable on their own. */

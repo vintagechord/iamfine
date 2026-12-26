@@ -2,9 +2,11 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import type { DayPlan, MealSlot } from './dietEngine';
 
-const { applyFoodPersonalization, parseFoodPersonalization, readFoodPersonalization, matchesAvoidedIngredient, AVOIDED_INGREDIENT_OPTIONS } = await import(new URL('./personalization.ts', import.meta.url).href) as typeof import('./personalization');
-const { generatePlanForDate, optimizePlanByUserContext } = await import(new URL('./dietEngine.ts', import.meta.url).href) as typeof import('./dietEngine');
+const { applyFoodPersonalization, foodChoices, parseFoodPersonalization, readFoodPersonalization, matchesAvoidedIngredient, hasRenalDietRestrictions, withFoodChoices, AVOIDED_INGREDIENT_OPTIONS } = await import(new URL('./personalization.ts', import.meta.url).href) as typeof import('./personalization');
+const { generatePlanForDate, missingDishNote, notesKeptByPlan, optimizePlanByPreference, optimizePlanByUserContext } = await import(new URL('./dietEngine.ts', import.meta.url).href) as typeof import('./dietEngine');
+const { MEAL_NUTRITION_RECIPES } = await import(new URL('./mealNutritionRecipes.ts', import.meta.url).href) as typeof import('./mealNutritionRecipes');
 const slots: MealSlot[] = ['breakfast', 'lunch', 'dinner', 'snack'];
+const year = Array.from({ length: 365 }, (_, day) => new Date(Date.UTC(2026, 0, 1 + day)).toISOString().slice(0, 10));
 const basePlan = () => generatePlanForDate('2026-09-07', 'other', 70);
 const menuNames = (plan: DayPlan) => slots.flatMap((slot) => {
     const meal = plan[slot];
@@ -219,4 +221,124 @@ test('ingredient-driven porridge replacements remove previous rice after the fin
         }
         assert.ok(porridgeReplacements > 0, 'excluded protein dishes rotate through a real porridge replacement');
     }
+});
+
+test('a replaced rice bowl, porridge or noodle dish still comes with rice', () => {
+    const settings = [
+        { symptoms: ['nausea'] },
+        ...AVOIDED_INGREDIENT_OPTIONS.map((option) => ({ avoidedIngredients: [option.value] })),
+    ].map(parseFoodPersonalization);
+    for (const date of year) {
+        const base = generatePlanForDate(date, 'other', 70);
+        for (const setting of settings) {
+            const { plan } = applyFoodPersonalization(base, setting);
+            for (const slot of ['breakfast', 'lunch', 'dinner'] as MealSlot[]) {
+                const { riceType, main } = plan[slot];
+                assert.ok(riceType || /죽|덮밥|국밥|초밥|국수|우동|피자|샌드위치/.test(main), `${date} ${slot} ${main}: ${JSON.stringify(setting)}`);
+            }
+        }
+    }
+});
+
+test('one meal or snack never lists the same food twice', () => {
+    const settings = [{ symptoms: ['nausea'] }, { symptoms: ['poor_appetite'] }, { symptoms: ['sore_mouth'] }, { texture: 'soft' }, { texture: 'soft', avoidedIngredients: ['soy', 'egg'] }].map(parseFoodPersonalization);
+    for (const date of year) {
+        const base = generatePlanForDate(date, 'other', 70);
+        for (const setting of settings) {
+            const { plan } = applyFoodPersonalization(base, setting);
+            for (const slot of slots) {
+                const names = [plan[slot].riceType, plan[slot].main, plan[slot].soup, ...plan[slot].sides].filter(Boolean);
+                assert.equal(new Set(names).size, names.length, `${date} ${slot} ${names.join(' / ')}`);
+            }
+        }
+    }
+});
+
+test('dishes whose own example recipe contains an avoided food are recognized by name', () => {
+    const contains = {
+        dairy: ['milk', 'yogurt', 'greekYogurt', 'ricotta'],
+        egg: ['egg'],
+        soy: ['tofu', 'silkenTofu', 'soyMilk', 'soyProtein', 'soybeanPaste', 'soySprouts'],
+        wheat: ['flour', 'bread', 'pasta'],
+        nuts: ['almond', 'walnut'],
+        fish: ['salmon', 'cod', 'mackerel'],
+        shellfish: ['shrimp'],
+        meat: ['chicken', 'beef', 'pork', 'duck'],
+    } as const;
+    for (const { value } of AVOIDED_INGREDIENT_OPTIONS) {
+        const missed = Object.entries(MEAL_NUTRITION_RECIPES)
+            .filter(([name, recipe]) => recipe.ingredients.some(([key]) => (contains[value] as readonly string[]).includes(key)) && !matchesAvoidedIngredient(name, [value]))
+            .map(([name]) => name);
+        assert.deepEqual(missed, [], value);
+    }
+});
+
+test('a cooking sentence about the surface of the food is not read as noodles', () => {
+    assert.equal(matchesAvoidedIngredient('속까지 충분히 익히고 표면이 타지 않게 구워요.', ['wheat']), false);
+    for (const name of ['라면', '쌀국수면', '면 요리']) assert.ok(matchesAvoidedIngredient(name, ['wheat']));
+});
+
+test('only kidney conditions hold back menu changes, with or without a code', () => {
+    const renal = (name: string, code?: string) => hasRenalDietRestrictions({ additionalConditions: [{ name, code }] });
+    for (const name of ['신부전', '만성 신부전', 'CKD', '신장질환', '신장애', '양쪽 신장 위축', '콩팥병', '고칼륨혈증']) assert.ok(renal(name), name);
+    for (const name of ['정신장애', '상세불명의 정신 장애', '부신장애', '심신 장애', '저신장증', 'adrenal insufficiency']) assert.equal(renal(name), false, name);
+    assert.ok(renal('정신장애와 신장질환'));
+    // The menu engine and the personalization step must agree, or one of them
+    // keeps changing meals that the other one promised to leave alone.
+    for (const name of ['신부전', '정신장애', '부신장애', '신장결석']) {
+        const held = optimizePlanByUserContext(basePlan(), { additionalConditions: [{ name }] }).notes.some((note) => note.includes('신장 관련 질환'));
+        assert.equal(held, renal(name), name);
+    }
+});
+
+test('kidney cancer is recognized by its everyday name too', () => {
+    for (const cancerType of ['신장암', '콩팥암']) assert.ok(hasRenalDietRestrictions({ cancerType }), cancerType);
+});
+
+test('a chosen chicken, fish or meat dish gives way to a gentle dish of the same kind', () => {
+    const settings = [{ texture: 'soft' }, { symptoms: ['sore_mouth'] }, { symptoms: ['nausea'] }].map(parseFoodPersonalization);
+    for (const date of year) {
+        for (const choice of ['chicken', 'fish', 'meat'] as const) {
+            const chosen = optimizePlanByPreference(generatePlanForDate(date, 'chemo', 70), [choice]).plan;
+            for (const setting of settings) {
+                const { plan } = applyFoodPersonalization(chosen, setting);
+                assert.equal(missingDishNote(plan, [choice]), null, `${date} ${JSON.stringify(setting)}`);
+            }
+        }
+    }
+});
+
+test('rice that is put back follows the cholesterol card', () => {
+    const context = { additionalConditions: [{ name: '콜레스테롤 관리', code: 'care:cholesterol' }] };
+    const settings = [{ symptoms: ['nausea'] }, ...['egg', 'meat', 'fish', 'soy'].map((item) => ({ avoidedIngredients: [item] }))].map(parseFoodPersonalization);
+    for (const date of year) {
+        const base = optimizePlanByUserContext(generatePlanForDate(date, 'other', 70), context);
+        for (const setting of settings) {
+            const { plan } = applyFoodPersonalization(base.plan, setting, context);
+            if (!notesKeptByPlan(base.notes, plan).some((note) => /잡곡밥/.test(note))) continue;
+            for (const slot of ['breakfast', 'lunch', 'dinner'] as MealSlot[]) assert.notEqual(plan[slot].riceType, '쌀밥', `${date} ${slot} ${JSON.stringify(setting)}`);
+        }
+    }
+});
+
+test('a replacement for an avoided food does not repeat another main dish of that day', () => {
+    const settings = [['egg'], ['soy'], ['fish'], ['meat'], ['soy', 'fish'], ['egg', 'soy', 'fish'], ['egg', 'soy', 'meat']]
+        .map((avoidedIngredients) => parseFoodPersonalization({ avoidedIngredients }));
+    for (const date of year) {
+        const base = generatePlanForDate(date, 'other', 70);
+        for (const setting of settings) {
+            const { plan } = applyFoodPersonalization(base, setting);
+            const mains = [plan.breakfast.main, plan.lunch.main, plan.dinner.main];
+            assert.equal(new Set(mains).size, 3, `${date} ${mains.join(' / ')} ${JSON.stringify(setting.avoidedIngredients)}`);
+        }
+    }
+});
+
+test('only the choices tapped here change, and the ones made on another device stay', () => {
+    const account = parseFoodPersonalization({ symptoms: ['nausea'], texture: 'soft', avoidedIngredients: ['dairy', 'egg'], updatedAt: '2026-12-25T00:00:00.000Z' });
+    assert.deepEqual(withFoodChoices(account, foodChoices(account)), account);
+    assert.deepEqual(withFoodChoices(account, { soy: true, dairy: false, sore_mouth: true }), {
+        ...account, symptoms: ['nausea', 'sore_mouth'], avoidedIngredients: ['egg', 'soy'],
+    });
+    assert.deepEqual(withFoodChoices(account, { texture: 'regular' }), { ...account, texture: 'regular' });
 });

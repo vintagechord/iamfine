@@ -1,4 +1,5 @@
 import { CALCIUM_FOOD_PATTERN, detectHealthConcerns, type HealthConcernKey } from './healthConcerns.ts';
+import { hasRenalDietRestrictions } from './personalization.ts';
 
 export type StageType =
     | 'diagnosis'
@@ -1577,7 +1578,7 @@ const LUNG_PROFILE_KEYWORDS = ['폐', 'lung'];
 const HEPATOBILIARY_PROFILE_KEYWORDS = ['간암', '간세포', 'liver', 'hepat', '담도', '담낭', 'biliary', 'gallbladder', 'cholangio'];
 const HEMATOLOGIC_PROFILE_KEYWORDS = ['백혈병', '림프종', '골수종', '혈액', 'leukemia', 'lymphoma', 'myeloma', 'hematologic', 'haematologic'];
 const THYROID_PROFILE_KEYWORDS = ['갑상선', 'thyroid', 'papillary', 'follicular'];
-const KIDNEY_PROFILE_KEYWORDS = ['신장', '신세포', '신우', 'kidney', 'renal'];
+const KIDNEY_PROFILE_KEYWORDS = ['신장', '콩팥', '신세포', '신우', 'kidney', 'renal'];
 const CERVICAL_PROFILE_KEYWORDS = ['자궁경부', '경부암', 'cervical'];
 
 function findMatchedKeyword(cancerTypeNormalized: string, keywords: string[]) {
@@ -1585,7 +1586,8 @@ function findMatchedKeyword(cancerTypeNormalized: string, keywords: string[]) {
 }
 
 export function detectCancerProfileMatch(cancerType?: string): CancerProfileMatch | null {
-    const cancerTypeNormalized = normalizeForMatch(cancerType ?? '');
+    // 두경부암 is not 경부암 and 폐경 is not 폐.
+    const cancerTypeNormalized = normalizeForMatch(cancerType ?? '').replace(/두경부|폐경/g, ' ');
     if (!cancerTypeNormalized) {
         return null;
     }
@@ -1655,7 +1657,7 @@ function foodConflictsWithGuard(food: string, guard: MenuGuard) {
     if (guard.soreMouth && /레몬|새콤|식초|피클|토마토|키위|귤|오렌지|파인애플/.test(normalized)) return true;
     if ((guard.soft || guard.diarrhea) && /샐러드|스틱|견과|아몬드|호두|우엉|연근|해초/.test(normalized)) return true;
     if (guard.diarrhea && /요거트|우유|치즈|생크림|미역|콩나물|숙주/.test(normalized)) return true;
-    if (guard.avoidRaw && !/익힌|숙회/.test(normalized) && /육회|날달걀|날계란|생굴|생연어|생선회|사시미|회덮밥|광어회|연어회|참치회|초밥/.test(normalized)) return true;
+    if (guard.avoidRaw && !/익힌|숙회|^달걀초밥/.test(normalized) && /육회|날달걀|날계란|생굴|생연어|생선회|사시미|회덮밥|광어회|연어회|참치회|초밥/.test(normalized)) return true;
     if (guard.lessSugar && !/무가당|무당|저당/.test(normalized) && /가당|설탕|시럽|콜라|탄산음료|케이크|사탕|초콜릿/.test(normalized)) return true;
     if (guard.lessFat && /치즈|버터|크림|마요|삼겹살|갈비|베이컨|소시지|튀김|후라이드|치킨|돈가스|돈까스/.test(normalized)) return true;
     if (guard.lessOil && /볶음|부침|튀김/.test(normalized)) return true;
@@ -1723,6 +1725,8 @@ function applyMenuGuard(plan: DayPlan, guard: MenuGuard) {
 }
 
 const FIBER_RICE_TYPES = ['귀리밥', '보리밥', '잡곡밥', '렌틸콩밥'];
+const FIBER_RICE_NOTE = '콜레스테롤을 생각해 귀리·보리·잡곡밥과 기름이 적은 메뉴로 골랐어요.';
+const CALCIUM_NOTE = '뼈 건강을 위해 끼니마다 칼슘·단백질 음식을 챙겼어요.';
 const CALCIUM_SIDES = ['브로콜리찜', '청경채볶음', '담백한 두부무침', '데친브로콜리'];
 const CALCIUM_SNACKS = ['무가당 요거트', '그릭요거트', '오트밀요거트'];
 
@@ -1737,6 +1741,10 @@ function applyFiberRice(plan: DayPlan) {
     });
 }
 
+function hasCalciumFood(meal: MealSuggestion) {
+    return [meal.main, meal.soup, ...meal.sides].some((food) => CALCIUM_FOOD_PATTERN.test(food));
+}
+
 /** One calcium food per meal and snack, only where the menu does not have one yet. */
 function applyCalciumFoods(plan: DayPlan, guard: MenuGuard) {
     const dayIndex = calendarDayIndex(plan.date);
@@ -1746,14 +1754,14 @@ function applyCalciumFoods(plan: DayPlan, guard: MenuGuard) {
     };
     MAIN_SLOTS.forEach((slot, slotIndex) => {
         const meal = plan[slot];
-        if ([meal.main, meal.soup, ...meal.sides].some((food) => CALCIUM_FOOD_PATTERN.test(food))) return;
+        if (hasCalciumFood(meal)) return;
         const side = pick(CALCIUM_SIDES, slotIndex, meal.sides);
         if (!side) return;
         meal.sides = [...meal.sides.slice(0, Math.max(0, meal.sides.length - 1)), side];
         syncMealDetails(meal, slot);
     });
     const snack = plan.snack;
-    if ([snack.main, snack.soup, ...snack.sides].some((food) => CALCIUM_FOOD_PATTERN.test(food))) return;
+    if (hasCalciumFood(snack)) return;
     const snackMain = pick(CALCIUM_SNACKS, 0, snack.sides);
     if (!snackMain) return;
     // Keep the scheduled fruit, vegetable or nuts beside the added yogurt.
@@ -1781,10 +1789,7 @@ export function optimizePlanByUserContext(plan: DayPlan, context: UserDietContex
     if (bmi !== null && bmi < 18.5) addNote('체중과 식사량이 줄고 있다면 의료진과 상의하고, 먹을 수 있는 식사와 간식을 나누어 드세요.');
     if (bmi !== null && bmi >= 25) addNote('치료 중 체중 조절은 현재 영양 상태를 확인한 뒤 의료진과 목표를 정해 주세요.');
 
-    const renal = cancerProfile === '신장암'
-        || hasCondition(['신장', '신부전', '콩팥', '투석', '고칼륨', 'kidney', 'renal', 'dialysis', 'hyperkal', 'CKD'])
-        || (context.additionalConditions ?? []).some((item) => /^(N0[0-8]|N1[7-9]|Z49|Z99\.?2|E87\.?5)/i.test(item.code ?? ''));
-    if (renal) {
+    if (cancerProfile === '신장암' || hasRenalDietRestrictions(context)) {
         addNote('신장 관련 질환은 신기능·투석 여부에 따라 단백질, 칼륨, 인, 수분 조절이 달라요. 제한량을 확인하기 전에는 자동으로 증감하지 않아요.');
         return { plan: optimized, notes };
     }
@@ -1812,8 +1817,8 @@ export function optimizePlanByUserContext(plan: DayPlan, context: UserDietContex
     applyMenuGuard(optimized, guard);
     if (concerns.has('cholesterol')) applyFiberRice(optimized);
     if (concerns.has('bone')) applyCalciumFoods(optimized, guard);
-    if (concerns.has('bone')) addNote('뼈 건강을 위해 끼니마다 칼슘·단백질 음식을 챙겼어요.');
-    if (concerns.has('cholesterol')) addNote('콜레스테롤을 생각해 귀리·보리·잡곡밥과 기름이 적은 메뉴로 골랐어요.');
+    if (concerns.has('bone')) addNote(CALCIUM_NOTE);
+    if (concerns.has('cholesterol')) addNote(FIBER_RICE_NOTE);
     if (concerns.has('body_fat')) addNote('체지방 관리를 위해 볶음 대신 찜과 나물로 바꿨어요. 치료 중이라 먹는 양은 줄이지 않았어요.');
     if (concerns.has('triglyceride')) addNote('중성지방을 생각해 단 음식과 기름진 음식을 뺐어요.');
     if (concerns.has('blood_sugar')) addNote('혈당을 생각해 단 음식을 빼고 끼니마다 채소를 넣었어요.');
@@ -1831,6 +1836,15 @@ export function optimizePlanByUserContext(plan: DayPlan, context: UserDietContex
     return { plan: optimized, notes };
 }
 
+/** Texture and avoided-food settings may take these foods out again, so ask about the finished plan. */
+export function notesKeptByPlan(notes: string[], plan: DayPlan) {
+    return notes.filter((note) => {
+        if (note === CALCIUM_NOTE) return MAIN_SLOTS.every((slot) => hasCalciumFood(plan[slot]));
+        if (note === FIBER_RICE_NOTE) return MAIN_SLOTS.some((slot) => FIBER_RICE_TYPES.includes(plan[slot].riceType));
+        return true;
+    });
+}
+
 export function optimizePlanByPreference(plan: DayPlan, preferences: PreferenceType[]) {
     const optimized = clonePlan(plan);
     const notes: string[] = [];
@@ -1842,11 +1856,24 @@ export function optimizePlanByPreference(plan: DayPlan, preferences: PreferenceT
         optimized[slot].riceType = hasIntegratedGrain(main) ? '' : optimized[slot].riceType || RICE_TYPES[positiveModulo(dayIndex + MAIN_SLOTS.indexOf(slot), RICE_TYPES.length)];
         syncMealDetails(optimized[slot], slot);
     };
+    // Each chosen dish keeps its own meal. Only a fourth dish has to replace one.
+    const claimed = new Set<MainSlot>();
+    const claim = (preferred: MainSlot) => {
+        const slot = ([preferred, 'lunch', 'dinner', 'breakfast'] as const).find((key) => !claimed.has(key)) ?? preferred;
+        claimed.add(slot);
+        return slot;
+    };
+    const alreadyServed = (families: string[]) => {
+        const served = MAIN_SLOTS.find((slot) => families.includes(proteinFamilyForMain(optimized[slot].main)));
+        if (served) claimed.add(served);
+        return Boolean(served);
+    };
     const preferFamily = (families: string[]) => {
-        if (MAIN_SLOTS.some((slot) => families.includes(proteinFamilyForMain(optimized[slot].main)))) return;
+        if (alreadyServed(families)) return;
+        const slot = claim('dinner');
         const pool = MONTHLY_MEAL_CATALOG.filter((item) => families.includes(proteinFamilyForMain(item.main)));
-        const chosen = chooseGuardedMain(optimized, 'dinner', {}, pool);
-        if (chosen) setMain('dinner', chosen);
+        const chosen = chooseGuardedMain(optimized, slot, {}, pool);
+        if (chosen) setMain(slot, chosen);
     };
 
     // General preferences are suitability checks, not a new fixed daily menu.
@@ -1870,20 +1897,18 @@ export function optimizePlanByPreference(plan: DayPlan, preferences: PreferenceT
     if (has('beef')) preferFamily(['beef']);
     if (has('chicken')) preferFamily(['chicken']);
     if (has('fish')) preferFamily(['fish']);
-    if (has('pork') && !MAIN_SLOTS.some((slot) => proteinFamilyForMain(optimized[slot].main) === 'pork')) {
-        setMain('dinner', ['돼지안심수육', '돼지안심구이', '돼지고기채소찜'][positiveModulo(dayIndex, 3)]);
+    if (has('pork') && !alreadyServed(['pork'])) {
+        setMain(claim('dinner'), ['돼지안심수육', '돼지안심구이', '돼지고기채소찜'][positiveModulo(dayIndex, 3)]);
     }
-    if (has('duck') && !MAIN_SLOTS.some((slot) => proteinFamilyForMain(optimized[slot].main) === 'duck')) {
-        setMain('dinner', ['오리고기구이', '오리고기채소볶음'][positiveModulo(dayIndex, 2)]);
+    if (has('duck') && !alreadyServed(['duck'])) {
+        setMain(claim('dinner'), ['오리고기구이', '오리고기채소볶음'][positiveModulo(dayIndex, 2)]);
     }
-    if (has('sashimi')) setMain('lunch', ['익힌 생선 숙회', '익힌 새우 숙회', '익힌 오징어 숙회'][positiveModulo(dayIndex, 3)]);
-    if (has('sushi')) setMain('lunch', ['익힌 새우 초밥', '달걀 초밥', '익힌 생선 초밥'][positiveModulo(dayIndex, 3)]);
-    if (has('noodle')) setMain('lunch', ['잔치국수(저염)', '닭고기쌀국수(저염)', '달걀우동(저염)'][positiveModulo(dayIndex, 3)]);
-    if (has('pizza')) setMain('lunch', ['채소피자', '닭고기피자', '버섯피자'][positiveModulo(dayIndex, 3)]);
-    if (has('sandwich')) setMain('lunch', ['달걀샌드위치', '닭가슴살샌드위치', '두부샌드위치'][positiveModulo(dayIndex, 3)]);
-    if (has('fried_chicken')) setMain('dinner', '치킨');
-    if (has('pizza') || has('sandwich') || has('fried_chicken') || has('noodle')) notes.push('원하는 메뉴를 한 끼에 반영했어요. 먹는 양은 컨디션에 맞추고 단백질·채소 반찬을 함께 준비해 주세요.');
-    if (has('sashimi') || has('sushi')) notes.push('회·초밥 선호는 속까지 익힌 재료로 반영했어요.');
+    if (has('sashimi')) setMain(claim('lunch'), ['익힌 생선 숙회', '익힌 새우 숙회', '익힌 오징어 숙회'][positiveModulo(dayIndex, 3)]);
+    if (has('sushi')) setMain(claim('lunch'), ['익힌 새우 초밥', '달걀 초밥', '익힌 생선 초밥'][positiveModulo(dayIndex, 3)]);
+    if (has('noodle')) setMain(claim('lunch'), ['잔치국수(저염)', '닭고기쌀국수(저염)', '달걀우동(저염)'][positiveModulo(dayIndex, 3)]);
+    if (has('pizza')) setMain(claim('lunch'), ['채소피자', '닭고기피자', '버섯피자'][positiveModulo(dayIndex, 3)]);
+    if (has('sandwich')) setMain(claim('lunch'), ['달걀샌드위치', '닭가슴살샌드위치', '두부샌드위치'][positiveModulo(dayIndex, 3)]);
+    if (has('fried_chicken')) setMain(claim('dinner'), '치킨');
     if (has('warm_food') || has('soupy')) notes.push('기존 국·수프를 드실 수 있는 온도와 양으로 준비해 주세요.');
     if (has('cool_food')) notes.push('음식은 안전하게 보관하고, 드실 때 견디기 편한 온도로 맞춰 주세요.');
     if (has('sweet')) notes.push('기존 과일·간식을 활용하고 단맛은 드실 수 있는 정도로 조절해 주세요.');
@@ -1892,6 +1917,42 @@ export function optimizePlanByPreference(plan: DayPlan, preferences: PreferenceT
     // A specific food preference must not undo an explicitly requested texture.
     if (soft) applyMenuGuard(optimized, { soft: true, bland: true });
     return { plan: optimized, notes };
+}
+
+const DISH_PREFERENCES: Partial<Record<PreferenceType, (main: string) => boolean>> = {
+    meat: (main) => ['chicken', 'beef', 'pork', 'duck'].includes(proteinFamilyForMain(main)),
+    beef: (main) => proteinFamilyForMain(main) === 'beef',
+    pork: (main) => proteinFamilyForMain(main) === 'pork',
+    chicken: (main) => proteinFamilyForMain(main) === 'chicken',
+    duck: (main) => proteinFamilyForMain(main) === 'duck',
+    fish: (main) => proteinFamilyForMain(main) === 'fish',
+    sashimi: (main) => /숙회/.test(main),
+    sushi: (main) => /초밥/.test(main),
+    noodle: (main) => /국수|우동/.test(main),
+    pizza: (main) => /피자/.test(main),
+    sandwich: (main) => /샌드위치/.test(main),
+    fried_chicken: (main) => /치킨/.test(main),
+};
+
+function servesDish(plan: DayPlan, key: PreferenceType) {
+    return MAIN_SLOTS.some((slot) => DISH_PREFERENCES[key]?.(plan[slot].main));
+}
+
+/** Health and texture rules may take a chosen dish out again, so ask about the finished plan. */
+export function missingDishNote(plan: DayPlan, preferences: PreferenceType[]) {
+    const missing = PREFERENCE_OPTIONS.filter(({ key }) => preferences.includes(key) && DISH_PREFERENCES[key] && !servesDish(plan, key));
+    return missing.length > 0
+        ? `${missing.map(({ label }) => label).join('·')} 메뉴는 건강 상태나 다른 선택과 맞지 않아 넣지 않았어요.` : null;
+}
+
+export function dishPreferenceNotes(plan: DayPlan, preferences: PreferenceType[]) {
+    const served = preferences.filter((key) => servesDish(plan, key));
+    const missing = missingDishNote(plan, preferences);
+    const notes: string[] = [];
+    if (served.some((key) => ['pizza', 'sandwich', 'fried_chicken', 'noodle'].includes(key))) notes.push('원하는 메뉴를 한 끼에 반영했어요. 먹는 양은 컨디션에 맞추고 단백질·채소 반찬을 함께 준비해 주세요.');
+    if (served.some((key) => key === 'sashimi' || key === 'sushi')) notes.push('회·초밥 선호는 속까지 익힌 재료로 반영했어요.');
+    if (missing) notes.push(missing);
+    return notes;
 }
 
 export function optimizePlanByMedications(plan: DayPlan, medications: string[]) {
