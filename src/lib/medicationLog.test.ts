@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-const { createSerialLogSaveQueue, isEditableMedicationDate, withMedicationTaken } = await import(new URL('./medicationLog.ts', import.meta.url).href) as typeof import('./medicationLog');
+const { collectChanges, createSerialLogSaveQueue, isEditableMedicationDate, withMedicationTaken } = await import(new URL('./medicationLog.ts', import.meta.url).href) as typeof import('./medicationLog');
 
 test('medication dates accept yesterday and today but reject future and invalid dates', () => {
     assert.equal(isEditableMedicationDate('2026-09-08', '2026-09-09'), true);
@@ -50,4 +50,43 @@ test('a failed save does not block a retry or let a queued stale-account task wr
     await oldAccount;
     await queue.enqueue(async () => { if (account === 'b') writes += 1; });
     assert.equal(writes, 1);
+});
+
+test('changes made while a save is running go together with the next one, each owner on its own', async () => {
+    const queue = createSerialLogSaveQueue();
+    const releases: Array<() => void> = [];
+    const saves: string[] = [];
+    const save = collectChanges(queue, async (owner: string, changes: string[]) => {
+        saves.push(`${owner}:${changes.join('+')}`);
+        await new Promise<void>((resolve) => { releases.push(resolve); });
+        return changes.length;
+    });
+    const settle = () => new Promise((resolve) => { setTimeout(resolve, 0); });
+    const first = save('a', '1');
+    await settle();
+    const together = [save('a', '2'), save('a', '3')];
+    const other = save('b', '4');
+    await settle();
+    assert.deepEqual(saves, ['a:1']);
+    releases[0]();
+    await settle();
+    // The one that is being saved takes no more changes.
+    const late = save('a', '5');
+    assert.deepEqual(saves, ['a:1', 'a:2+3']);
+    for (const index of [1, 2, 3]) { releases[index](); await settle(); }
+    assert.deepEqual(saves, ['a:1', 'a:2+3', 'b:4', 'a:5']);
+    assert.deepEqual(await Promise.all([first, ...together, other, late]), [1, 2, 2, 1, 1]);
+});
+
+test('a failed joint save is told to each change in it and does not block the next one', async () => {
+    const queue = createSerialLogSaveQueue();
+    let online = false;
+    const save = collectChanges(queue, async (owner: string, changes: string[]) => {
+        if (!online) throw new Error('offline');
+        return `${owner}:${changes.join('+')}`;
+    });
+    const results = await Promise.allSettled([save('a', '1'), save('a', '2')]);
+    assert.deepEqual(results.map(({ status }) => status), ['rejected', 'rejected']);
+    online = true;
+    assert.equal(await save('a', '3'), 'a:3');
 });

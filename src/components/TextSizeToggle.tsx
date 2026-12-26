@@ -1,13 +1,15 @@
 'use client';
 
-import { useEffect, useState } from 'react';
-import { getAuthSessionUser, hasSupabaseEnv, supabase } from '@/lib/supabaseClient';
+import { useEffect, useRef, useState } from 'react';
+import { patchAccountMetadata, readAccountScope } from '@/lib/accountMetadata';
+import { getAuthSessionUser, supabase } from '@/lib/supabaseClient';
 
 type TextScaleMode = 'normal' | 'large';
 
 const TEXT_SCALE_STORAGE_KEY = 'iamfine:text-scale:v1';
+/** Present while the size chosen here has not reached the account, whose older size must not undo it. */
+const UNSENT_STORAGE_KEY = 'iamfine:text-scale-unsent:v1';
 const LARGE_TEXT_CLASS = 'ui-text-large';
-const USER_METADATA_NAMESPACE = 'iamfine';
 const UI_PREFERENCES_KEY = 'uiPreferences';
 
 function normalizeTextScaleMode(raw: unknown): TextScaleMode | null {
@@ -35,6 +37,23 @@ function readStoredTextScaleMode() {
     }
 }
 
+function hasUnsentTextScale() {
+    try {
+        return localStorage.getItem(UNSENT_STORAGE_KEY) !== null;
+    } catch {
+        return false;
+    }
+}
+
+function setUnsentTextScale(unsent: boolean) {
+    try {
+        if (unsent) localStorage.setItem(UNSENT_STORAGE_KEY, '1');
+        else localStorage.removeItem(UNSENT_STORAGE_KEY);
+    } catch {
+        // Ignore storage quota/privacy mode errors.
+    }
+}
+
 function persistTextScaleMode(mode: TextScaleMode) {
     try {
         localStorage.setItem(TEXT_SCALE_STORAGE_KEY, mode);
@@ -43,53 +62,34 @@ function persistTextScaleMode(mode: TextScaleMode) {
     }
 }
 
-function readMetadataTextScaleMode(raw: unknown) {
-    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
-        return null;
-    }
-
-    const root = raw as Record<string, unknown>;
-    const namespaced = root[USER_METADATA_NAMESPACE];
-    if (!namespaced || typeof namespaced !== 'object' || Array.isArray(namespaced)) {
-        return null;
-    }
-
-    const scoped = namespaced as Record<string, unknown>;
-    const preferences = scoped[UI_PREFERENCES_KEY];
-    if (!preferences || typeof preferences !== 'object' || Array.isArray(preferences)) {
-        return null;
-    }
-
-    const preferenceRecord = preferences as Record<string, unknown>;
-    return normalizeTextScaleMode(preferenceRecord.textScale);
+function readUiPreferences(scoped: Record<string, unknown>) {
+    const raw = scoped[UI_PREFERENCES_KEY];
+    return raw && typeof raw === 'object' && !Array.isArray(raw) ? raw as Record<string, unknown> : {};
 }
 
-function buildUpdatedUserMetadata(raw: unknown, textScale: TextScaleMode) {
-    const root =
-        raw && typeof raw === 'object' && !Array.isArray(raw) ? { ...(raw as Record<string, unknown>) } : {};
+let lastSave = 0;
 
-    const namespacedRaw = root[USER_METADATA_NAMESPACE];
-    const namespaced =
-        namespacedRaw && typeof namespacedRaw === 'object' && !Array.isArray(namespacedRaw)
-            ? { ...(namespacedRaw as Record<string, unknown>) }
-            : {};
-
-    const preferencesRaw = namespaced[UI_PREFERENCES_KEY];
-    const preferences =
-        preferencesRaw && typeof preferencesRaw === 'object' && !Array.isArray(preferencesRaw)
-            ? { ...(preferencesRaw as Record<string, unknown>) }
-            : {};
-
-    preferences.textScale = textScale;
-    namespaced[UI_PREFERENCES_KEY] = preferences;
-    root[USER_METADATA_NAMESPACE] = namespaced;
-
-    return root;
+async function saveTextScale(textScale: TextScaleMode) {
+    const thisSave = ++lastSave;
+    try {
+        const session = await supabase?.auth.getSession();
+        const userId = session?.data.session?.user.id;
+        if (!userId) return;
+        const saved = await patchAccountMetadata(userId, (scoped) => ({
+            [UI_PREFERENCES_KEY]: { ...readUiPreferences(scoped), textScale },
+        }));
+        if (!saved) console.error('글자 크기 설정 저장 실패');
+        // A later tap that is still on its way has not reached the account, even when it chose the same size.
+        else if (thisSave === lastSave && readStoredTextScaleMode() === textScale) setUnsentTextScale(false);
+    } catch (error) {
+        console.error('글자 크기 설정 저장 실패', error);
+    }
 }
 
 export default function TextSizeToggle() {
     const [mode, setMode] = useState<TextScaleMode>('normal');
-    const [saving, setSaving] = useState(false);
+    // Counts taps so an account answer that arrives late cannot undo the size just chosen.
+    const tapsRef = useRef(0);
 
     useEffect(() => {
         let canceled = false;
@@ -100,72 +100,51 @@ export default function TextSizeToggle() {
             setMode(localMode);
         }, 0);
 
-        const syncInitialModeFromAccount = async () => {
-            if (!hasSupabaseEnv || !supabase) {
+        const syncModeFromAccount = async () => {
+            const taps = tapsRef.current;
+            const { user, metadataSource } = await getAuthSessionUser();
+            if (canceled || !user || metadataSource !== 'server' || taps !== tapsRef.current) {
                 return;
             }
 
-            const { user, error } = await getAuthSessionUser();
-            if (canceled || error || !user) {
+            const accountMode = normalizeTextScaleMode(readUiPreferences(readAccountScope(user.user_metadata)).textScale);
+            if (!accountMode || hasUnsentTextScale()) {
+                void saveTextScale(readStoredTextScaleMode());
                 return;
             }
-
-            const metadataMode = readMetadataTextScaleMode(user.user_metadata);
-            const resolvedMode = metadataMode ?? localMode;
-
-            if (!canceled) {
-                setMode(resolvedMode);
-                applyTextScale(resolvedMode);
-                persistTextScaleMode(resolvedMode);
-            }
-
-            if (!metadataMode) {
-                const updatedMetadata = buildUpdatedUserMetadata(user.user_metadata, resolvedMode);
-                const { error: updateError } = await supabase.auth.updateUser({
-                    data: updatedMetadata,
-                });
-                if (updateError) {
-                    console.error('글자 크기 설정 초기 동기화 실패', updateError);
-                }
-            }
+            setMode(accountMode);
+            applyTextScale(accountMode);
+            persistTextScaleMode(accountMode);
         };
 
-        void syncInitialModeFromAccount();
+        // Runs once when the page opens and again when another account signs in.
+        let syncedUserId: string | null = null;
+        let syncTimer = 0;
+        const subscription = supabase?.auth.onAuthStateChange((_event, session) => {
+            const userId = session?.user.id ?? null;
+            if (userId === syncedUserId) return;
+            syncedUserId = userId;
+            window.clearTimeout(syncTimer);
+            if (userId) syncTimer = window.setTimeout(() => { void syncModeFromAccount(); }, 0);
+        }).data.subscription;
 
         return () => {
             canceled = true;
             window.clearTimeout(initialModeTimer);
+            window.clearTimeout(syncTimer);
+            subscription?.unsubscribe();
         };
     }, []);
 
-    const toggleTextScale = async () => {
+    const toggleTextScale = () => {
         const nextMode: TextScaleMode = mode === 'large' ? 'normal' : 'large';
 
+        tapsRef.current += 1;
         setMode(nextMode);
         applyTextScale(nextMode);
         persistTextScaleMode(nextMode);
-
-        if (!hasSupabaseEnv || !supabase) {
-            return;
-        }
-
-        setSaving(true);
-        const { user, error } = await getAuthSessionUser();
-        if (error || !user) {
-            setSaving(false);
-            return;
-        }
-
-        const updatedMetadata = buildUpdatedUserMetadata(user.user_metadata, nextMode);
-        const { error: updateError } = await supabase.auth.updateUser({
-            data: updatedMetadata,
-        });
-
-        setSaving(false);
-
-        if (updateError) {
-            console.error('글자 크기 설정 저장 실패', updateError);
-        }
+        setUnsentTextScale(true);
+        void saveTextScale(nextMode);
     };
 
     return (
@@ -175,7 +154,6 @@ export default function TextSizeToggle() {
             onClick={toggleTextScale}
             aria-label={mode === 'large' ? '글자 크기를 기본으로 변경' : '글자 크기를 크게 변경'}
             aria-pressed={mode === 'large'}
-            disabled={saving}
         >
             <span className="textSizeToggleIcon text-base font-semibold" aria-hidden="true">가</span>
             <span suppressHydrationWarning>{mode === 'large' ? '기본 글자' : '큰 글자'}</span>
