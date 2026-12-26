@@ -109,16 +109,39 @@ test('health news cancellation propagates to every upstream and never returns a 
     const controller = new AbortController();
     const route = loadRoute(async (_url, init) => new Promise<Response>((_resolve, reject) => {
         assert.ok(init.signal);
+        // Like the real fetch, a request that is already cancelled is never sent.
+        if (init.signal.aborted) return reject(init.signal.reason);
         signals.push(init.signal);
         init.signal.addEventListener('abort', () => reject(init.signal?.reason), { once: true });
     }));
     const pending = route.GET(new NextRequest('http://localhost/api/custom-alerts?mode=general', { signal: controller.signal }));
-    assert.equal(signals.length, 11);
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(signals.length, 10, 'the second press list waits for its turn');
     controller.abort();
     const response = await pending;
     assert.equal(response.status, 503);
     assert.ok(signals.every((signal) => signal.aborted));
+    assert.equal(signals.length, 10, 'nothing is sent after it was cancelled');
     assert.equal((await response.json()).updatedAt, undefined);
+});
+
+test('press lists are read in turn, because the site mixes up lists that are asked for at the same moment', async () => {
+    let asked = 0;
+    let answered = 0;
+    const route = loadRoute(async (url) => {
+        if (!url.includes('/pr_list1.ncc')) return new Response(sourceBody(url, '도서관 행사 일정 안내'));
+        const number = ++asked;
+        const isAlone = answered === number - 1;
+        await new Promise((resolve) => setTimeout(resolve, 5));
+        const isMixedUp = !isAlone || asked !== number;
+        answered += 1;
+        return new Response(isMixedUp ? '<table><tbody></tbody></table>'
+            : `<tr><td>${publicationDay.replaceAll('-', '.')}</td><a onclick="fncView(${number})">유방암 환자 교육 ${number}</a></tr>`);
+    });
+    const payload = await (await route.GET(new NextRequest('http://localhost/api/custom-alerts?cancerType=유방암'))).json();
+    assert.equal(asked, 3, 'two pages and the search for this illness');
+    assert.equal(payload.partial, false);
+    assert.deepEqual(payload.items.map((item: { title: string }) => item.title).sort(), ['유방암 환자 교육 1', '유방암 환자 교육 2', '유방암 환자 교육 3']);
 });
 
 test('a title with an impossible character code does not drop the other articles from that source', async () => {

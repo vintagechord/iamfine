@@ -277,7 +277,7 @@ async function fetchText(url: string, signal: AbortSignal) {
         },
         // A cached page would be shown as just updated; each browser already keeps its own copy for an hour.
         cache: 'no-store',
-        signal: AbortSignal.any([signal, AbortSignal.timeout(8000)]),
+        signal,
     });
 
     if (!response.ok) {
@@ -321,8 +321,17 @@ async function collectArticles(keyword: string, signal: AbortSignal) {
             parse: (body) => parseRssItems(body, '구글 뉴스', 'https://news.google.com'),
         });
     }
+    const limit = AbortSignal.any([signal, AbortSignal.timeout(8000)]);
+    let lastPressList: Promise<unknown> = Promise.resolve();
+    const read = (url: string) => {
+        if (!url.includes('/pr_list1.ncc')) return fetchText(url, limit);
+        // The site mixes up press lists that are asked for at the same moment, so each waits for the one before.
+        const body = lastPressList.then(() => fetchText(url, limit));
+        lastPressList = body.catch(() => undefined);
+        return body;
+    };
     const results = await Promise.allSettled(sources.map(async (source) => {
-        const body = await fetchText(source.url, signal);
+        const body = await read(source.url);
         // Articles without a readable date are never shown, so a source left with none has changed its layout.
         const items = source.parse(body).filter((item) => parseArticleDate(item.publishedAt) !== null);
         // HTML error pages and changed board layouts should not masquerade as a successful empty feed.
