@@ -2,7 +2,9 @@
 
 import Link from 'next/link';
 import { usePathname, useSearchParams } from 'next/navigation';
+import { useEffect } from 'react';
 import { CalendarDays, Ellipsis, NotebookPen, Pill, Utensils } from 'lucide-react';
+import { ignoreRepeatedTap } from '@/lib/repeatedTap';
 
 const ITEMS = [
     { href: '/diet', label: '식단', icon: Utensils, key: 'diet' },
@@ -20,7 +22,12 @@ function activeKey(pathname: string, view: string | null) {
 }
 
 export default function BottomNavigation({ placement = 'mobile' }: { placement?: 'mobile' | 'desktop' }) {
-    const active = activeKey(usePathname(), useSearchParams().get('view'));
+    const pathname = usePathname();
+    const view = useSearchParams().get('view');
+    const active = activeKey(pathname, view);
+
+    // The second tap on a link must not press a button on the page it just opened.
+    useEffect(() => ignoreRepeatedTap(), [pathname, view]);
 
     return (
         <nav className={placement === 'desktop' ? 'desktopNavigation' : 'bottomNavigation'} aria-label="주요 메뉴">

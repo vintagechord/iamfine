@@ -1,7 +1,8 @@
 'use client';
 
 import { X } from 'lucide-react';
-import { type ReactNode, useEffect, useId, useRef } from 'react';
+import { type ReactNode, useEffect, useId, useRef, useState } from 'react';
+import { ignoreRepeatedTap } from '@/lib/repeatedTap';
 import styles from './Sheet.module.css';
 
 type SheetProps = {
@@ -16,6 +17,7 @@ type SheetProps = {
 export default function Sheet({ title, onClose, children, footer }: SheetProps) {
     const dialogRef = useRef<HTMLDialogElement>(null);
     const pressedBackdropRef = useRef(false);
+    const [browserCloses, setBrowserCloses] = useState(0);
     const titleId = useId();
 
     useEffect(() => {
@@ -30,7 +32,9 @@ export default function Sheet({ title, onClose, children, footer }: SheetProps) 
         body.style.width = '100%';
         body.style.overflow = 'hidden';
         if (!dialog.open) dialog.showModal();
+        ignoreRepeatedTap();
         return () => {
+            ignoreRepeatedTap();
             if (dialog.open) dialog.close();
             if (previous === null) body.removeAttribute('style');
             else body.setAttribute('style', previous);
@@ -39,11 +43,23 @@ export default function Sheet({ title, onClose, children, footer }: SheetProps) 
         };
     }, []);
 
+    // Still mounted after the browser closed it: the page is keeping the sheet, for example while saving.
+    useEffect(() => {
+        const dialog = dialogRef.current;
+        if (browserCloses > 0 && dialog && !dialog.open) dialog.showModal();
+    }, [browserCloses]);
+
     return (
         <dialog
             ref={dialogRef}
             className={styles.sheet}
             aria-labelledby={titleId}
+            onClose={(event) => {
+                // A repeated back press closes the dialog without asking, so the page has to hear about it.
+                if (event.currentTarget.open) return;
+                onClose();
+                setBrowserCloses((count) => count + 1);
+            }}
             onCancel={(event) => {
                 event.preventDefault();
                 onClose();
