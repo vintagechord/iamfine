@@ -48,6 +48,19 @@ test('action links never become restaurant names or hide a later named place lin
     assert.deepEqual(parseVerifiedRestaurantPlaces(html).map(({ placeId, name }) => ({ placeId, name })), [{ placeId: '123', name: '바른밥 서울역점' }]);
 });
 
+test('badges and the kind of food in a place link are not part of the name', () => {
+    const link = (id: number, inner: string) => `<a href="https://m.place.naver.com/restaurant/${id}?entry=pll">${inner}</a>`;
+    const places = parseVerifiedRestaurantPlaces([
+        link(1, '<div></div>'),
+        link(1, '<span>바른죽&amp;비빔밥 서울역점</span><span><span><span>플레이스 플러스</span><svg></svg></span></span><span>죽</span>'),
+        link(1, '<span>영업 중</span><span>19:30에 라스트오더</span>'),
+        link(2, '<span><mark>두부</mark>마을</span><span>두부요리</span>'),
+        link(3, '<span>숲</span><span>한식</span>'),
+        link(3, '<span>영업 중</span><span>22:00에 영업 종료</span>'),
+    ].join(''));
+    assert.deepEqual(places.map((place) => place.name), ['바른죽&비빔밥 서울역점', '두부마을', '숲']);
+});
+
 test('same-named branches keep separate place IDs and unrelated partial-token mentions are not evidence', () => {
     const places = ['123','456'].map((placeId)=>({placeId,name:'바른밥 서울역점',naverMapUrl:`https://map.naver.com/p/entry/place/${placeId}`,baseScore:199}));
     const results=rankVerifiedRestaurants('서울역',[...places,places[0]],[{title:'서울역점 모음',url:'https://example.com/a',source:'example.com'},{title:'바른밥 서울역점 후기',url:'https://example.com/b',source:'example.com'}]);
