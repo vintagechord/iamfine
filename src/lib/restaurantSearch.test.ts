@@ -61,6 +61,14 @@ test('badges and the kind of food in a place link are not part of the name', () 
     assert.deepEqual(places.map((place) => place.name), ['바른죽&비빔밥 서울역점', '두부마을', '숲']);
 });
 
+test('places listed as bars are not suggested for a meal', () => {
+    const place = (id: number, name: string, kind: string) => `<a href="https://m.place.naver.com/restaurant/${id}"><span>${name}</span><span>${kind}</span></a>
+        <a href="https://m.place.naver.com/restaurant/${id}"><span>영업 중</span><span>23:00에 영업 종료</span></a>`;
+    const kinds = ['이자카야', '요리주점', '맥주,호프', '포장마차', '와인', '바(BAR)', '술집'];
+    const html = kinds.map((kind, index) => place(index + 1, `골목집 ${index + 1}`, kind)).join('') + place(99, '호프만 생선구이', '생선구이');
+    assert.deepEqual(parseVerifiedRestaurantPlaces(html).map(({ name }) => name), ['호프만 생선구이']);
+});
+
 test('same-named branches keep separate place IDs and unrelated partial-token mentions are not evidence', () => {
     const places = ['123','456'].map((placeId)=>({placeId,name:'바른밥 서울역점',naverMapUrl:`https://map.naver.com/p/entry/place/${placeId}`,baseScore:199}));
     const results=rankVerifiedRestaurants('서울역',[...places,places[0]],[{title:'서울역점 모음',url:'https://example.com/a',source:'example.com'},{title:'바른밥 서울역점 후기',url:'https://example.com/b',source:'example.com'}]);
