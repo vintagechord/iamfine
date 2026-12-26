@@ -3,7 +3,8 @@
 import Link from 'next/link';
 import { useCallback, useEffect, useState } from 'react';
 import { useRouter, useSearchParams } from 'next/navigation';
-import { getAuthSessionUser, hasSupabaseEnv, supabase } from '@/lib/supabaseClient';
+import { isSignedOut } from '@/lib/authErrors';
+import { getAuthSessionUser, hasSupabaseEnv, retryLoad, signOutHere, supabase } from '@/lib/supabaseClient';
 
 type AuthMode = 'login' | 'signup';
 
@@ -34,6 +35,7 @@ export default function AuthPage() {
     const [message, setMessage] = useState('');
     const [loading, setLoading] = useState(false);
     const [checkingAuth, setCheckingAuth] = useState(true);
+    const [checkFailed, setCheckFailed] = useState(false);
     const [loggedInUserId, setLoggedInUserId] = useState<string | null>(null);
     const [nickname, setNickname] = useState('');
 
@@ -46,9 +48,12 @@ export default function AuthPage() {
         }
 
         setCheckingAuth(true);
+        setCheckFailed(false);
         const { user, error: userError } = await getAuthSessionUser();
 
-        if (userError || !user) {
+        if (!user) {
+            // Someone who is signed in would think the login was lost if the empty form appeared.
+            setCheckFailed(!isSignedOut(userError));
             setLoggedInUserId(null);
             setNickname('');
             setCheckingAuth(false);
@@ -112,8 +117,8 @@ export default function AuthPage() {
         }
 
         setLoading(true);
-        const { error } = await supabase.auth.signUp({
-            email,
+        const { data, error } = await supabase.auth.signUp({
+            email: email.trim(),
             password,
         });
         setLoading(false);
@@ -121,7 +126,11 @@ export default function AuthPage() {
         if (error) {
             setMessage(toKoreanAuthMessage(error.message));
         } else {
-            setMessage('회원가입을 완료했어요.');
+            // No session yet means the account still has to be confirmed from the email.
+            // An address that is already registered gets no mail; its answer has no identities.
+            setMessage(data.session ? '회원가입을 완료했어요.'
+                : data.user?.identities?.length === 0 ? toKoreanAuthMessage('User already registered')
+                : '인증 메일을 보냈어요. 메일 속 링크를 누른 뒤 로그인해 주세요.');
             setConfirmPassword('');
             await loadAuthState();
         }
@@ -140,7 +149,7 @@ export default function AuthPage() {
 
         setLoading(true);
         const { error } = await supabase.auth.signInWithPassword({
-            email,
+            email: email.trim(),
             password,
         });
         setLoading(false);
@@ -161,7 +170,7 @@ export default function AuthPage() {
         }
 
         setLoading(true);
-        const { error } = await supabase.auth.signOut();
+        const error = await signOutHere();
         setLoading(false);
 
         if (error) {
@@ -213,7 +222,15 @@ export default function AuthPage() {
                     </div>
                 )}
 
-                {!checkingAuth && !loggedInUserId && (
+                {!checkingAuth && checkFailed && (
+                    <div role="alert" className="space-y-3 text-center">
+                        <p className="py-4 text-base text-[var(--ui-muted)]">로그인 상태를 확인하지 못했어요. 인터넷 연결을 확인해 주세요.</p>
+                        <button type="button" onClick={() => retryLoad(() => { void loadAuthState(); })} className="uiButton uiButton--primary w-full">다시 확인하기</button>
+                        <button type="button" onClick={() => setCheckFailed(false)} className="uiButton uiButton--ghost w-full">이메일로 로그인하기</button>
+                    </div>
+                )}
+
+                {!checkingAuth && !loggedInUserId && !checkFailed && (
                     <>
                         <nav className="uiSegmented mb-6 grid grid-cols-2" aria-label="로그인 또는 회원가입">
                             <button type="button" onClick={() => changeAuthMode('login')} disabled={loading} aria-pressed={authMode === 'login'} className="uiButton uiButton--ghost">로그인</button>

@@ -2,7 +2,8 @@
 
 import Link from 'next/link';
 import { useEffect, useState } from 'react';
-import { getAuthSessionUser, hasSupabaseEnv, supabase } from '@/lib/supabaseClient';
+import { isSignedOut } from '@/lib/authErrors';
+import { getAuthSessionUser, hasSupabaseEnv, signOutHere, supabase } from '@/lib/supabaseClient';
 
 type AuthActionButtonProps = {
     showSignUpWhenLoggedOut?: boolean;
@@ -29,8 +30,9 @@ export default function AuthActionButton({
             }
 
             const { user, error } = await getAuthSessionUser();
+            // When the check itself failed, the login is still stored on this device.
             if (mounted) {
-                setLoggedIn(!error && Boolean(user));
+                setLoggedIn(Boolean(user) || !isSignedOut(error));
             }
         };
 
@@ -49,8 +51,8 @@ export default function AuthActionButton({
 
         const {
             data: { subscription },
-        } = supabase.auth.onAuthStateChange((_event, session) => {
-            setLoggedIn(Boolean(session?.user));
+        } = supabase.auth.onAuthStateChange((event, session) => {
+            if (session || event === 'SIGNED_OUT') setLoggedIn(Boolean(session));
         });
 
         return () => {
@@ -68,8 +70,7 @@ export default function AuthActionButton({
         setLoading(true);
         setSignOutError(false);
         try {
-            const { error } = await supabase.auth.signOut();
-            if (error) {
+            if (await signOutHere()) {
                 setSignOutError(true);
                 return;
             }
