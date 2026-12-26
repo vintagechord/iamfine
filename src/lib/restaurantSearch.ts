@@ -29,7 +29,7 @@ export function restaurantFocusTermsFromFoodSignals(signals: readonly string[]) 
 
 function cleanText(value: string) {
     return value.replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, '$1').replace(/<[^>]*>/g, ' ')
-        .replace(/&amp;/g, '&').replace(/&quot;/g, '"').replace(/&#0*39;|&apos;/g, "'")
+        .replace(/&amp;/g, '&').replace(/&quot;/g, '"').replace(/&#(?:0*39|x0*27);|&apos;/gi, "'")
         .replace(/&nbsp;/g, ' ').replace(/[\u0000-\u001f\u007f]/g, ' ').replace(/\s+/g, ' ').trim();
 }
 

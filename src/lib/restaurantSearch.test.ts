@@ -63,9 +63,10 @@ test('badges and the kind of food in a place link are not part of the name', () 
 
 test('a newly opened place is read by its own name, and its coupon does not decide its kind', () => {
     const card = (id: number, name: string, kind: string, coupon = '') => `<a href="https://map.naver.com/p/entry/place/${id}?entry=pll"><img src="a.jpg"></a>
-        <a href="https://map.naver.com/p/entry/place/${id}?entry=pll"><div><div><span>${name}</span></div></div>${coupon}<div><span>${kind}</span><span>서울 종로구 계동</span></div></a>`;
-    const html = card(1, '봄날빵집 계동점', '베이커리') + card(2, '봄날숯불구이', '육류,고기요리', '<div>예약하면 맥주 1병 쿠폰 외</div>') + card(3, '봄날골목', '이자카야', '<div>음료 쿠폰</div>');
-    assert.deepEqual(parseVerifiedRestaurantPlaces(html).map(({ name }) => name), ['봄날빵집 계동점', '봄날숯불구이']);
+        <a href="https://map.naver.com/p/entry/place/${id}?entry=pll"><div class="iaJzS"><div class="LGJdP"><span>${name}</span></div></div>${coupon && `<div class="PdahN">${coupon}</div>`}<div class="qI_q5"><span class="NOJeK">${kind}</span><span class="NOJeK">서울 종로구 계동</span></div></a>`;
+    const html = card(1, '봄날빵집 계동점', '베이커리') + card(2, '봄날숯불구이', '육류,고기요리', '예약하면 맥주 1병 쿠폰 외') + card(3, '봄날골목', '이자카야', '음료 쿠폰')
+        + card(4, 'Spring&#x27;s 샐러드&amp;포케', '다이어트,샐러드');
+    assert.deepEqual(parseVerifiedRestaurantPlaces(html).map(({ name }) => name), ['봄날빵집 계동점', '봄날숯불구이', "Spring's 샐러드&포케"]);
 });
 
 test('places listed as bars are not suggested for a meal', () => {
