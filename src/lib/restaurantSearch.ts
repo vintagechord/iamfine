@@ -79,16 +79,18 @@ function placeIdentity(href: string) {
 }
 
 const BAR_KIND = /술집|주점|이자카야|호프|포장마차|맥주|와인|\bbar\b/i;
+// The meal plans say to avoid raw fish. Some sushi places are listed only as Japanese food, so their name counts too.
+const RAW_FISH = /초밥|스시|생선회|횟집/;
 
 export function parseVerifiedRestaurantPlaces(html: string): RestaurantPlace[] {
     const places = new Map<string, RestaurantPlace>();
-    const bars = new Set<string>();
+    const excluded = new Set<string>();
     const anchors = html.matchAll(/<a\b([^>]*)>([\s\S]*?)<\/a>/gi);
     for (const [, attributes, body] of anchors) {
         const href = attributes.match(/\bhref\s*=\s*(["'])(.*?)\1/i)?.[2];
         if (!href) continue;
         const placeId = placeIdentity(href);
-        if (!placeId || places.has(placeId) || bars.has(placeId)) continue;
+        if (!placeId || places.has(placeId) || excluded.has(placeId)) continue;
         // Only a named place link is a candidate; prose from search results is never a place name.
         // Its first part is the name; badges and the kind of place follow in parts of their own.
         const parts = body.match(/^\s*(?:<div\b[^>]*>\s*)*<span\b[^>]*>([\s\S]*?)<\/span>([\s\S]*)$/i);
@@ -96,7 +98,7 @@ export function parseVerifiedRestaurantPlaces(html: string): RestaurantPlace[] {
         if (name.length < (parts ? 1 : 2) || name.length > 60 || /^(?:홈|메뉴|메뉴판|리뷰|방문자|블로그|사진|길찾기|예약(?:하기)?|전화|더보기|자세히\s*보기|네이버지도)(?:\s|$)/.test(name)) continue;
         // A coupon has a line of its own and may name a drink the place gives away.
         const kind = cleanText((parts?.[2] ?? '').replace(/<div\b[^>]*>[^<]*<\/div>/gi, ''));
-        if (BAR_KIND.test(kind)) { bars.add(placeId); continue; }
+        if (BAR_KIND.test(kind) || RAW_FISH.test(`${name} ${kind}`)) { excluded.add(placeId); continue; }
         places.set(placeId, { placeId, name, naverMapUrl: `https://map.naver.com/p/entry/place/${placeId}`, baseScore: Math.max(0, 200 - places.size) });
     }
     return [...places.values()];
