@@ -5,7 +5,6 @@ import { useEffect, useMemo, useState } from 'react';
 import { CircleHelp } from 'lucide-react';
 import {
     applyDinnerCarbSafety,
-    formatDateKey,
     formatDateLabel,
     generateMonthPlans,
     optimizePlanByMedications,
@@ -21,8 +20,12 @@ import {
 import { parseAdditionalConditionsFromUnknown, type AdditionalCondition } from '@/lib/additionalConditions';
 import { hasMedicationCabinet } from '@/lib/medicationCabinet';
 import { applyFoodPersonalization, hasRenalDietRestrictions, parseFoodPersonalization, readFoodPersonalization } from '@/lib/personalization';
+import LoadFailed from '@/components/LoadFailed';
+import { isSignedOut } from '@/lib/authErrors';
 import { getAuthSessionUser, hasSupabaseEnv, supabase } from '@/lib/supabaseClient';
-import { buildDietRecordContext, applyMealRecordGuidance } from '@/lib/dietRecordContext';
+import { settleActiveStage } from '@/lib/treatmentStages';
+import { useKoreaToday } from '@/lib/useKoreaToday';
+import { buildDietRecordContext, applyMealRecordGuidance, recordsLowIntake } from '@/lib/dietRecordContext';
 
 type StageStatus = 'planned' | 'active' | 'completed';
 
@@ -90,6 +93,7 @@ const TREATMENT_META_PREFIX = 'treatment-meta-v1';
 const DIET_DAILY_LOGS_TABLE = 'diet_daily_logs';
 const USER_METADATA_NAMESPACE = 'iamfine';
 const DATE_KEY_PATTERN = /^\d{4}-\d{2}-\d{2}$/;
+const PLAN_MONTH_PATTERN = /^(19|20)\d{2}-(0[1-9]|1[0-2])$/;
 const TWO_WEEK_DAYS = 14;
 
 const PREFERENCE_LABELS = Object.fromEntries(
@@ -529,10 +533,6 @@ function parseMonthKey(raw: string) {
     };
 }
 
-function toMonthInputValue(year: number, monthZeroBased: number) {
-    return `${year}-${String(monthZeroBased + 1).padStart(2, '0')}`;
-}
-
 function offsetDateKey(baseDateKey: string, offset: number) {
     const [year, month, day] = baseDateKey.split('-').map(Number);
     const date = new Date(year, month - 1, day);
@@ -649,10 +649,10 @@ function recommendAdaptivePreferencesByRecentLogs(logs: Record<string, DayLog>, 
 }
 
 export default function DietCalendarPage() {
-    const now = new Date();
-    const todayKey = formatDateKey(now);
+    const todayKey = useKoreaToday();
 
     const [loading, setLoading] = useState(true);
+    const [loadFailed, setLoadFailed] = useState(false);
     const [userId, setUserId] = useState<string | null>(null);
     const [profile, setProfile] = useState<ProfileRow | null>(null);
     const [treatmentMeta, setTreatmentMeta] = useState<TreatmentMeta | null>(null);
@@ -664,7 +664,9 @@ export default function DietCalendarPage() {
     const [foodPersonalization, setFoodPersonalization] = useState(() => parseFoodPersonalization(null));
     const [dailyPreferences, setDailyPreferences] = useState<Record<string, PreferenceType[]>>({});
     const [logs, setLogs] = useState<Record<string, DayLog>>({});
-    const [monthValue, setMonthValue] = useState(toMonthInputValue(now.getFullYear(), now.getMonth()));
+    const [pickedMonth, setPickedMonth] = useState<string | null>(null);
+    // A year being typed, or a month typed as text in desktop Safari, is not a month yet.
+    const monthValue = pickedMonth && PLAN_MONTH_PATTERN.test(pickedMonth) ? pickedMonth : todayKey.slice(0, 7);
     const [showCalendarInfoModal, setShowCalendarInfoModal] = useState(false);
 
     const { year, month } = useMemo(() => parseMonthKey(monthValue), [monthValue]);
@@ -712,109 +714,120 @@ export default function DietCalendarPage() {
                 return;
             }
 
-            const { user, error: authError } = await getAuthSessionUser();
-            if (authError || !user) {
-                setUserId(null);
-                setProfile(null);
-                setTreatmentMeta(null);
-                setDailyPreferences({});
-                setMedications([]);
-                setMedicationSchedules([]);
-                setAdditionalConditions([]);
-                setFoodPersonalization(parseFoodPersonalization(null));
-                setLogs({});
-                setStageType('other');
-                setActiveStage(null);
-                setLoading(false);
-                return;
-            }
-
-            const uid = user.id;
-            setUserId(uid);
-            const metadata = readIamfineMetadata(user.user_metadata);
-            setAdditionalConditions(metadata.additionalConditions);
-            setFoodPersonalization(readFoodPersonalization(user.user_metadata));
-            const localTreatmentMeta = parseTreatmentMeta(localStorage.getItem(getTreatmentMetaKey(uid)));
-            const resolvedTreatmentMeta = metadata.treatmentMeta ?? localTreatmentMeta;
-            setTreatmentMeta(resolvedTreatmentMeta);
-
-            const [{ data: profileData }, { data: stageData }] = await Promise.all([
-                supabase
-                    .from('profiles')
-                    .select('user_id, birth_year, sex, height_cm, weight_kg, ethnicity')
-                    .eq('user_id', uid)
-                    .maybeSingle(),
-                supabase
-                    .from('treatment_stages')
-                    .select('id, stage_type, stage_label, stage_order, status, created_at')
-                    .eq('user_id', uid)
-                    .order('stage_order', { ascending: true })
-                    .order('created_at', { ascending: true }),
-            ]);
-
-            const rows = (stageData ?? []) as TreatmentStageRow[];
-            const activeStage = rows.find((row) => row.status === 'active') ?? rows[0];
-            setActiveStage(activeStage ?? null);
-            if (activeStage) {
-                setStageType(activeStage.stage_type);
-            } else {
-                setStageType('other');
-            }
-            setProfile((profileData as ProfileRow | null) ?? null);
-
-            const parsed = parseDietStore(localStorage.getItem(getStoreKey(uid)));
-            let serverLogs: Record<string, DayLog> = {};
-            const { data: serverLogRows, error: serverLogsError } = await supabase
-                .from(DIET_DAILY_LOGS_TABLE)
-                .select('date_key, log_payload')
-                .eq('user_id', uid)
-                .order('date_key', { ascending: true });
-            if (serverLogsError) {
-                if (!isDietLogTableMissingError(serverLogsError)) {
-                    console.error('서버 기록 조회 실패', serverLogsError);
+            try {
+                const { user, error: authError } = await getAuthSessionUser();
+                if (authError || !user) {
+                    setUserId(null);
+                    setProfile(null);
+                    setTreatmentMeta(null);
+                    setDailyPreferences({});
+                    setMedications([]);
+                    setMedicationSchedules([]);
+                    setAdditionalConditions([]);
+                    setFoodPersonalization(parseFoodPersonalization(null));
+                    setLogs({});
+                    setStageType('other');
+                    setActiveStage(null);
+                    setLoadFailed(!isSignedOut(authError));
+                    return;
                 }
-            } else {
-                serverLogs = parseServerDietLogs(serverLogRows as unknown);
-            }
-            const mergedLogs = {
-                ...metadata.dailyLogs,
-                ...parsed.logs,
-                ...serverLogs,
-            };
-            const cabinetSaved = hasMedicationCabinet(user.user_metadata);
-            const resolvedMedications = cabinetSaved || metadata.medications.length > 0 ? metadata.medications : parsed.medications;
-            const resolvedMedicationSchedules =
-                cabinetSaved || metadata.medicationSchedules.length > 0 ? metadata.medicationSchedules : parsed.medicationSchedules;
-            const resolvedDailyPreferences =
-                Object.keys(metadata.dailyPreferences).length > 0
-                    ? metadata.dailyPreferences
-                    : parsed.dailyPreferences;
 
-            if (!localTreatmentMeta && resolvedTreatmentMeta) {
-                localStorage.setItem(getTreatmentMetaKey(uid), JSON.stringify(resolvedTreatmentMeta));
+                const uid = user.id;
+                setUserId(uid);
+                const metadata = readIamfineMetadata(user.user_metadata);
+                setAdditionalConditions(metadata.additionalConditions);
+                setFoodPersonalization(readFoodPersonalization(user.user_metadata));
+                const localTreatmentMeta = parseTreatmentMeta(localStorage.getItem(getTreatmentMetaKey(uid)));
+                const resolvedTreatmentMeta = metadata.treatmentMeta ?? localTreatmentMeta;
+                setTreatmentMeta(resolvedTreatmentMeta);
+
+                await settleActiveStage(supabase, uid);
+                const [{ data: profileData, error: profileError }, { data: stageData, error: stageError }] = await Promise.all([
+                    supabase
+                        .from('profiles')
+                        .select('user_id, birth_year, sex, height_cm, weight_kg, ethnicity')
+                        .eq('user_id', uid)
+                        .maybeSingle(),
+                    supabase
+                        .from('treatment_stages')
+                        .select('id, stage_type, stage_label, stage_order, status, created_at')
+                        .eq('user_id', uid)
+                        .order('stage_order', { ascending: true })
+                        .order('created_at', { ascending: true }),
+                ]);
+
+                // A plan built without the treatment stage would look right but suit someone else.
+                if (profileError || stageError) throw profileError ?? stageError;
+
+                const rows = (stageData ?? []) as TreatmentStageRow[];
+                const activeStage = rows.find((row) => row.status === 'active') ?? rows[0];
+                setActiveStage(activeStage ?? null);
+                if (activeStage) {
+                    setStageType(activeStage.stage_type);
+                } else {
+                    setStageType('other');
+                }
+                setProfile((profileData as ProfileRow | null) ?? null);
+
+                let serverLogs: Record<string, DayLog> = {};
+                const { data: serverLogRows, error: serverLogsError } = await supabase
+                    .from(DIET_DAILY_LOGS_TABLE)
+                    .select('date_key, log_payload')
+                    .eq('user_id', uid)
+                    .order('date_key', { ascending: true });
+                if (serverLogsError) {
+                    // Without the records the plan would differ from the one on the diet screen.
+                    if (!isDietLogTableMissingError(serverLogsError)) throw serverLogsError;
+                } else {
+                    serverLogs = parseServerDietLogs(serverLogRows as unknown);
+                }
+                // Read after the last wait: a choice made meanwhile must not be written over below.
+                const parsed = parseDietStore(localStorage.getItem(getStoreKey(uid)));
+                const mergedLogs = {
+                    ...metadata.dailyLogs,
+                    ...parsed.logs,
+                    ...serverLogs,
+                };
+                const cabinetSaved = hasMedicationCabinet(user.user_metadata);
+                const resolvedMedications = cabinetSaved || metadata.medications.length > 0 ? metadata.medications : parsed.medications;
+                const resolvedMedicationSchedules =
+                    cabinetSaved || metadata.medicationSchedules.length > 0 ? metadata.medicationSchedules : parsed.medicationSchedules;
+                // Same order as the diet screen: this device holds the latest choice.
+                const resolvedDailyPreferences =
+                    Object.keys(parsed.dailyPreferences).length > 0
+                        ? parsed.dailyPreferences
+                        : metadata.dailyPreferences;
+
+                if (!localTreatmentMeta && resolvedTreatmentMeta) {
+                    localStorage.setItem(getTreatmentMetaKey(uid), JSON.stringify(resolvedTreatmentMeta));
+                }
+                if (
+                    JSON.stringify(parsed.medications) !== JSON.stringify(resolvedMedications) ||
+                    JSON.stringify(parsed.medicationSchedules) !== JSON.stringify(resolvedMedicationSchedules) ||
+                    Object.keys(serverLogs).length > 0 ||
+                    Object.keys(metadata.dailyPreferences).length > 0
+                ) {
+                    localStorage.setItem(
+                        getStoreKey(uid),
+                        JSON.stringify({
+                            ...parsed,
+                            medications: resolvedMedications,
+                            medicationSchedules: resolvedMedicationSchedules,
+                            logs: mergedLogs,
+                            dailyPreferences: resolvedDailyPreferences,
+                        } satisfies DietStore)
+                    );
+                }
+                setDailyPreferences(resolvedDailyPreferences);
+                setMedications(resolvedMedications);
+                setMedicationSchedules(resolvedMedicationSchedules);
+                setLogs(mergedLogs);
+            } catch (loadError) {
+                console.error('월간 식단표 불러오기 실패', loadError);
+                setLoadFailed(true);
+            } finally {
+                setLoading(false);
             }
-            if (
-                JSON.stringify(parsed.medications) !== JSON.stringify(resolvedMedications) ||
-                JSON.stringify(parsed.medicationSchedules) !== JSON.stringify(resolvedMedicationSchedules) ||
-                Object.keys(serverLogs).length > 0 ||
-                Object.keys(metadata.dailyPreferences).length > 0
-            ) {
-                localStorage.setItem(
-                    getStoreKey(uid),
-                    JSON.stringify({
-                        ...parsed,
-                        medications: resolvedMedications,
-                        medicationSchedules: resolvedMedicationSchedules,
-                        logs: mergedLogs,
-                        dailyPreferences: resolvedDailyPreferences,
-                    } satisfies DietStore)
-                );
-            }
-            setDailyPreferences(resolvedDailyPreferences);
-            setMedications(resolvedMedications);
-            setMedicationSchedules(resolvedMedicationSchedules);
-            setLogs(mergedLogs);
-            setLoading(false);
         };
 
         const timer = window.setTimeout(() => {
@@ -842,10 +855,9 @@ export default function DietCalendarPage() {
             const byDatePreferences = dailyPreferences[dateKey];
             const adaptivePreferences = recommendAdaptivePreferencesByRecentLogs(logs, dateKey);
             const targetPreferences = mergePreferences(adaptivePreferences, byDatePreferences ?? []);
-            const yesterdayLog = logs[offsetDateKey(dateKey, -1)];
             const lowAppetiteRisk = foodPersonalization.symptoms.length > 0
                 || targetPreferences.includes('appetite_boost')
-                || (yesterdayLog ? eatenTrackItems(yesterdayLog).length <= 2 : false);
+                || recordsLowIntake(logs[offsetDateKey(dateKey, -1)]);
             const appliedPreferences = lowAppetiteRisk
                 ? targetPreferences.filter((preference) => preference !== 'weight_loss')
                 : targetPreferences;
@@ -868,10 +880,10 @@ export default function DietCalendarPage() {
             const source =
                 byDatePreferences && byDatePreferences.length > 0
                     ? adaptivePreferences.length > 0
-                        ? ('당일 확정 + 기록 자동 반영' as const)
+                        ? ('당일 확정 + 기록 자동' as const)
                         : ('당일 확정' as const)
                     : adaptivePreferences.length > 0
-                      ? ('기록 자동 반영' as const)
+                      ? ('기록 자동' as const)
                       : ('' as const);
 
             return {
@@ -882,6 +894,10 @@ export default function DietCalendarPage() {
             };
         });
     }, [year, month, stageType, userDietContext, medications, dailyPreferences, logs, bmi, foodPersonalization]);
+
+    if (loadFailed) {
+        return <LoadFailed title="월간 식단표를 불러오지 못했어요" />;
+    }
 
     return (
         <main className="mx-auto max-w-4xl space-y-6">
@@ -900,7 +916,7 @@ export default function DietCalendarPage() {
                             </button>
                         </div>
                         <p className="mt-1 text-sm text-gray-600 dark:text-gray-300">
-                            현재 치료 단계: {STAGE_TYPE_LABELS[stageType]}
+                            현재 치료 단계: {loading ? '확인 중…' : STAGE_TYPE_LABELS[stageType]}
                         </p>
                     </div>
                     <div className="grid w-full grid-cols-2 gap-2 sm:flex sm:w-auto">
@@ -919,7 +935,7 @@ export default function DietCalendarPage() {
                     </div>
                 </div>
 
-                {!userId && (
+                {!loading && !userId && (
                     <p className="mt-4 rounded-xl bg-[var(--ui-surface-muted)] px-4 py-3 text-sm leading-relaxed text-[var(--ui-muted)]">
                         로그인하면 치료 단계와 연동된 맞춤 식단표를 볼 수 있어요.
                     </p>
@@ -968,8 +984,9 @@ export default function DietCalendarPage() {
                             type="month"
                             aria-label="월 선택"
                             enterKeyHint="done"
-                            value={monthValue}
-                            onChange={(event) => setMonthValue(event.target.value)}
+                            value={pickedMonth ?? monthValue}
+                            onChange={(event) => setPickedMonth(event.target.value)}
+                            onBlur={() => setPickedMonth((picked) => (picked && PLAN_MONTH_PATTERN.test(picked) ? picked : null))}
                             className="mt-2 block min-h-12 w-full min-w-0 rounded-xl border border-[var(--ui-border)] bg-[var(--ui-surface)] px-3 py-2 text-base text-[var(--ui-ink)] sm:w-auto"
                         />
                     </label>
