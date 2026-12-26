@@ -33,7 +33,9 @@ export function createRestaurantFinder({ fetcher = fetch, now = Date.now, source
         if (cached && cached.expires > now()) return cached.result;
         cache.delete(query);
         const html = await fetchRestaurantText(`https://search.naver.com/search.naver?where=nexearch&query=${encodeURIComponent(query)}`, signal, sourceTimeoutMs, fetcher);
-        if (!html.trim() || /captcha|자동입력\s*방지|비정상적인\s*접근|서비스\s*이용이\s*제한/i.test(html)) throw new Error('Restaurant search source blocked');
+        // A normal page names captcha in its scripts as well; only a blocked one shows it.
+        const shown = html.replace(/<script\b[\s\S]*?<\/script\s*>/gi, '');
+        if (!shown.trim() || /captcha|자동입력\s*방지|비정상적인\s*접근|서비스\s*이용이\s*제한/i.test(shown)) throw new Error('Restaurant search source blocked');
         const result = { places: parseVerifiedRestaurantPlaces(html), sources: webSources(html) };
         if (result.places.length > 0 && !signal.aborted) {
             if (cache.size >= 32) cache.delete(cache.keys().next().value!);

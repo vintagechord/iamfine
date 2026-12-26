@@ -42,6 +42,16 @@ test('complete outage remains retryable, partial results survive, and empty page
     assert.equal((await blocked(params(), signal())).body.availability, 'unavailable');
 });
 
+test('a normal page that only names captcha in its scripts is not taken for a blocked one', async () => {
+    const settings = '<script>var api = {"captchaApi":{"image":"https://captcha.nid.naver.com/a.gif"}}</script>';
+    const availabilityOf = async (html: string) =>
+        (await createRestaurantFinder({ fetcher: (async () => new Response(html)) as typeof fetch })(params(), signal())).body.availability;
+    assert.equal(await availabilityOf(settings + place), 'ready');
+    assert.equal(await availabilityOf(`${settings}<p>검색 결과가 없습니다.</p>`), 'empty');
+    assert.equal(await availabilityOf(`${settings}<img src="https://captcha.nid.naver.com/a.gif">`), 'unavailable');
+    assert.equal(await availabilityOf(settings), 'unavailable');
+});
+
 test('failed reverse lookup never runs locationless searches and coordinates are never cached or forwarded to search', async () => {
     const requested: string[] = [];
     const fetcher = (async (url: string | URL | Request, init?: RequestInit) => {
