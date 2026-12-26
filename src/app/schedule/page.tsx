@@ -2,15 +2,19 @@
 
 import Link from 'next/link';
 import { ChevronLeft, ChevronRight, Pill, Plus } from 'lucide-react';
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import VisitSheet, { VisitKindIcon, type VisitDraft } from '@/components/VisitSheet';
-import { daysShortBefore, medicationSupply, readMedicationCabinet } from '@/lib/medicationCabinet';
+import { applyChange, changedFields, forgetChanges, type SentChanges } from '@/lib/changedFields';
+import { daysShortBefore, describeShortage, medicationSupply, readMedicationCabinet } from '@/lib/medicationCabinet';
 import { useKoreaToday } from '@/lib/useKoreaToday';
+import { useSaveError } from '@/lib/useSaveError';
 import { useVisitSchedules } from '@/lib/useVisitSchedules';
 import {
     buildMonthGrid,
     dateLeafParts,
+    findMissingVisits,
     formatVisitCountdown,
+    formatVisitScheduleDate,
     formatVisitScheduleTime,
     getUpcomingVisit,
     getVisitKind,
@@ -22,11 +26,16 @@ import {
 } from '@/lib/visitSchedules';
 import styles from './schedule.module.css';
 
-type EditorState = { revision: number; initial: Partial<VisitScheduleItem>; editing: boolean } | null;
-type Notice = { revision: number; text: string; deleted?: VisitScheduleItem } | null;
+/** listed: the appointments there were when the sheet was opened. */
+type EditorState = { revision: number; initial: Partial<VisitScheduleItem>; editing: boolean; listed: VisitScheduleItem[] } | null;
+/** wasGuest: the deleted ones were not in the account yet, only on this device. */
+type Notice = { revision: number; text: string; deleted?: VisitScheduleItem[]; wasGuest?: boolean } | null;
 
 const WEEKDAYS = ['일', '월', '화', '수', '목', '금', '토'];
 const SHORT_KIND: Record<VisitKind, string> = { clinic: '진료', test: '검사', treatment: '치료', pharmacy: '약', other: '일정' };
+
+/** What was told as failed. Not part of the screen, which can be left and opened again before it arrives. */
+const sentChanges: SentChanges<VisitScheduleItem> = new Map();
 
 function DateLeaf({ date, size }: { date: string; size: 'large' | 'small' }) {
     const { month, day, weekday } = dateLeafParts(date);
@@ -40,17 +49,29 @@ function DateLeaf({ date, size }: { date: string; size: 'large' | 'small' }) {
 }
 
 export default function SchedulePage() {
-    const { ready, failed, visits, metadata, accountRevision, save, reload } = useVisitSchedules();
+    const { ready, failed, signedOut, visits, guestVisits, metadata, accountRevision, save, keepGuestVisits, reload } = useVisitSchedules();
     const todayKey = useKoreaToday();
     const [pickedMonth, setPickedMonth] = useState<string | null>(null);
     const [editorState, setEditor] = useState<EditorState>(null);
     const [noticeState, setNotice] = useState<Notice>(null);
     const [saving, setSaving] = useState(false);
-    const [error, setError] = useState('');
+    const noticeRef = useRef<HTMLDivElement>(null);
+    const isOpenRef = useRef(false);
+
+    useEffect(() => {
+        isOpenRef.current = true;
+        return () => { isOpenRef.current = false; };
+    }, []);
 
     // Anything opened for a previous account is dropped with that account.
     const editor = editorState?.revision === accountRevision ? editorState : null;
     const notice = noticeState?.revision === accountRevision ? noticeState : null;
+    const [error, setError] = useSaveError(visits, editor !== null);
+
+    // Closing the sheet returns to where the list was, which can leave this message and its undo above the screen.
+    useEffect(() => {
+        if (notice) noticeRef.current?.scrollIntoView({ block: 'center' });
+    }, [notice]);
 
     const { upcoming, past } = useMemo(() => splitVisits(visits, todayKey), [visits, todayKey]);
     const next = getUpcomingVisit(visits) ?? upcoming[0] ?? null;
@@ -65,49 +86,77 @@ export default function SchedulePage() {
         const supply = medicationSupply(item, todayKey);
         return supply ? [{ item, supply }] : [];
     }), [metadata, todayKey]);
-    const runOutDates = new Set(supplies.flatMap(({ supply }) => supply.lastDay ? [supply.lastDay] : []));
+    const runOutDates = new Set(supplies.flatMap(({ supply }) => supply.status !== 'empty' && supply.lastDay ? [supply.lastDay] : []));
     const shortages = next ? supplies
-        .map(({ item, supply }) => ({ name: item.name, days: daysShortBefore(supply, next.visitDate, todayKey) }))
-        .filter(({ days }) => days > 0)
+        .map(({ item, supply }) => ({
+            item,
+            days: daysShortBefore(supply, next.visitDate, todayKey),
+            text: describeShortage(item, supply, next.visitDate, todayKey),
+        }))
+        .filter(({ text }) => text)
         .sort((a, b) => b.days - a.days) : [];
 
     const open = (initial: Partial<VisitScheduleItem>, editing: boolean) => {
         if (!ready || saving) return;
         setError('');
         setNotice(null);
-        setEditor({ revision: accountRevision, initial, editing });
+        setEditor({ revision: accountRevision, initial, editing, listed: visits });
     };
 
     const run = async (update: (current: VisitScheduleItem[]) => VisitScheduleItem[], done: Omit<NonNullable<Notice>, 'revision'>) => {
-        if (saving) return;
+        if (saving) return false;
         const revision = accountRevision;
         setSaving(true);
         setError('');
         const result = await save(update);
+        if (editor?.editing && (result || !isOpenRef.current)) forgetChanges(editor.initial as VisitScheduleItem, sentChanges);
         setSaving(false);
-        if (result === null) return;
+        if (result === null) return false;
         if (!result) {
             setError('저장하지 못했어요. 인터넷을 확인하고 다시 눌러 주세요.');
-            return;
+            return false;
         }
         setEditor(null);
         setNotice({ revision, ...done });
+        return true;
     };
 
     const saveDraft = (draft: VisitDraft) => {
-        const target = editor?.editing ? editor.initial.id : undefined;
-        const createdAt = new Date().toISOString();
+        if (!editor) return;
+        const { editing, listed } = editor;
+        const initial = editor.initial as VisitScheduleItem;
+        const entered = { ...draft, createdAt: new Date().toISOString() };
         setPickedMonth(draft.visitDate.slice(0, 7));
-        void run((current) => target && current.some((item) => item.id === target)
-            ? current.map((item) => item.id === target ? { ...item, ...draft, createdAt } : item)
-            : [...current, { id: target ?? `visit-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`, ...draft, createdAt }],
-        { text: target ? '일정을 바꿨어요.' : '일정을 넣었어요.' });
+        void run((current) => {
+            const saved = current.find((item) => item.id === draft.id);
+            // One that is gone, deleted on another device, is put there again.
+            const next = editing ? applyChange(initial, saved ?? initial, () => changedFields(entered, initial), sentChanges) : entered;
+            return saved ? current.map((item) => item === saved ? next : item) : [...current, ...findMissingVisits(current, [next], listed)];
+        }, { text: editing ? '일정을 바꿨어요.' : '일정을 넣었어요.' });
+    };
+
+    const addGuestVisits = async () => {
+        if (await run((current) => [...current, ...findMissingVisits(current, guestVisits)], { text: '일정을 넣었어요.' })) keepGuestVisits([]);
+    };
+
+    const dropGuestVisits = () => {
+        keepGuestVisits([]);
+        setError('');
+        setNotice({ revision: accountRevision, text: '일정을 지웠어요.', deleted: guestVisits, wasGuest: true });
     };
 
     const deleteVisit = () => {
-        const target = visits.find((item) => item.id === editor?.initial.id);
-        if (!target) return;
-        void run((current) => current.filter((item) => item.id !== target.id), { text: '일정을 지웠어요.', deleted: target });
+        if (!editor?.initial.id) return;
+        const initial = editor.initial as VisitScheduleItem;
+        const { id } = initial;
+        // It can be gone already: deleted on another device, or here while the answer got lost.
+        const deleted = [visits.find((item) => item.id === id) ?? initial];
+        void run((current) => {
+            // 되돌리기 brings back what the account held, which another device may have changed.
+            const saved = current.find((item) => item.id === id);
+            if (saved) deleted[0] = applyChange(initial, saved, () => ({}), sentChanges);
+            return current.filter((item) => item !== saved);
+        }, { text: '일정을 지웠어요.', deleted });
     };
 
     const renderRow = (item: VisitScheduleItem, isPast = false) => (
@@ -142,12 +191,15 @@ export default function SchedulePage() {
             </header>
 
             {notice && (
-                <div className={styles.notice} role="status">
+                <div ref={noticeRef} className={styles.notice} role="status">
                     <p>{notice.text}</p>
                     {notice.deleted && (
                         <button type="button" disabled={saving} onClick={() => {
-                            const { deleted } = notice;
-                            void run((current) => current.some((item) => item.id === deleted!.id) ? current : [...current, deleted!], { text: '지운 일정을 되돌렸어요.' });
+                            const { deleted, wasGuest } = notice;
+                            if (wasGuest) {
+                                keepGuestVisits(deleted!);
+                                setNotice(null);
+                            } else void run((current) => [...current, ...findMissingVisits(current, deleted!, visits)], { text: '지운 일정을 되돌렸어요.' });
                         }}>되돌리기</button>
                     )}
                 </div>
@@ -165,7 +217,25 @@ export default function SchedulePage() {
                 </section>
             ) : (
                 <>
-                    <section className={styles.next} aria-label="다음 진료">
+                    {signedOut && (
+                        <section className={`uiCard ${styles.state}`}>
+                            <p>로그인하면 내 일정을 볼 수 있어요.</p>
+                            <Link href="/auth" className="uiButton uiButton--primary">로그인하기</Link>
+                        </section>
+                    )}
+                    {guestVisits.length > 0 && (
+                        <section className={`uiCard ${styles.state}`} aria-label="로그인 전에 적은 일정">
+                            <p>로그인하기 전에 적은 일정이 있어요.</p>
+                            <ul>
+                                {guestVisits.map((item) => (
+                                    <li key={item.id}><strong>{formatVisitScheduleDate(item.visitDate)}</strong> {[getVisitTitle(item), item.hospitalName].filter(Boolean).join(', ')}</li>
+                                ))}
+                            </ul>
+                            <button type="button" className="uiButton uiButton--primary" disabled={saving} onClick={() => { void addGuestVisits(); }}>내 일정에 넣기</button>
+                            <button type="button" className="uiButton uiButton--ghost" disabled={saving} onClick={dropGuestVisits}>지우기</button>
+                        </section>
+                    )}
+                    {(next || !signedOut) && <section className={styles.next} aria-label="다음 진료">
                         {next ? (
                             <>
                                 <button type="button" className={styles.nextMain} onClick={() => open(next, true)} disabled={saving}>
@@ -187,7 +257,7 @@ export default function SchedulePage() {
                                 {shortages.length > 0 && (
                                     <Link href="/medicine" className={styles.shortage}>
                                         <Pill size={20} aria-hidden="true" />
-                                        <span>진료 전에 {shortages[0].name}{shortages.length > 1 ? ` 외 ${shortages.length - 1}개` : ''}, <strong>{shortages[0].days}일치 모자라요</strong></span>
+                                        <span>진료 전에 {shortages[0].item.name}{shortages.length > 1 ? ` 외 ${shortages.length - 1}개` : ''}, <strong>{shortages[0].text}</strong></span>
                                         <ChevronRight size={18} aria-hidden="true" />
                                     </Link>
                                 )}
@@ -198,7 +268,7 @@ export default function SchedulePage() {
                                 <span>예약표를 보고 날짜를 눌러 보세요.</span>
                             </div>
                         )}
-                    </section>
+                    </section>}
 
                     <section className={`uiCard ${styles.calendar}`} aria-label="달력">
                         <div className={styles.monthBar}>

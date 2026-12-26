@@ -67,6 +67,17 @@ export function mergeVisitScheduleLists(...lists: VisitScheduleItem[][]) {
     return normalizeVisitScheduleList(Array.from(byId.values()));
 }
 
+/**
+ * Those the account does not have yet. The same words mean the same appointment, written before signing in or
+ * entered again after a lost answer. Next to one that the list already showed (`listed`) it is a second one.
+ */
+export function findMissingVisits(current: VisitScheduleItem[], wanted: VisitScheduleItem[], listed: VisitScheduleItem[] = []) {
+    const content = (item: VisitScheduleItem) => JSON.stringify([item.visitDate, item.visitTime, item.hospitalName, item.treatmentNote, item.preparationNote]);
+    const unlisted = current.filter(({ id }) => !listed.some((item) => item.id === id));
+    return wanted.filter((item) => !current.some(({ id }) => id === item.id) && !unlisted.some((saved) =>
+        content(saved) === content(item) && (!saved.kind || !item.kind || saved.kind === item.kind)));
+}
+
 export function areVisitScheduleListsSame(left: VisitScheduleItem[], right: VisitScheduleItem[]) {
     if (left.length !== right.length) {
         return false;
@@ -189,6 +200,11 @@ export function hasSavedVisitSchedules(raw: unknown): boolean {
     const scoped = (raw as Record<string, unknown>).iamfine;
     return Boolean(scoped && typeof scoped === 'object' && !Array.isArray(scoped)
         && Array.isArray((scoped as Record<string, unknown>).visitSchedules));
+}
+
+/** An older account copy without a list, and nothing kept on this device: that is not the same as having no appointments. */
+export function areVisitsUnknown(metadata: unknown, local: VisitScheduleItem[] | null, metadataSource: 'server' | 'session') {
+    return metadataSource === 'session' && local === null && !hasSavedVisitSchedules(metadata);
 }
 
 /** Fresh account data wins; offline session metadata must not overwrite a confirmed device cache. */

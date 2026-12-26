@@ -3,8 +3,8 @@
 import Link from 'next/link';
 import { CalendarClock, ChevronRight } from 'lucide-react';
 import { useEffect, useState } from 'react';
-import { getAuthSessionUser, hasSupabaseEnv, supabase } from '@/lib/supabaseClient';
-import { formatVisitCountdown, formatVisitScheduleDate, formatVisitScheduleTime, getUpcomingVisit, getVisitScheduleKey, hasSavedVisitSchedules, parseVisitScheduleCache, resolveVisitSchedules, type VisitScheduleItem } from '@/lib/visitSchedules';
+import { getAuthSessionUser, hasSupabaseEnv, isReasonToReload, supabase } from '@/lib/supabaseClient';
+import { areVisitsUnknown, formatVisitCountdown, formatVisitScheduleDate, formatVisitScheduleTime, getUpcomingVisit, getVisitScheduleKey, hasSavedVisitSchedules, parseVisitScheduleCache, parseVisitScheduleList, resolveVisitSchedules, type VisitScheduleItem } from '@/lib/visitSchedules';
 
 export default function NextVisitSummary() {
     const [visits, setVisits] = useState<VisitScheduleItem[]>([]);
@@ -15,6 +15,7 @@ export default function NextVisitSummary() {
     useEffect(() => {
         let disposed = false;
         let requestId = 0;
+        let shownUserId: string | null = null;
         let refreshTimer: ReturnType<typeof setTimeout> | null = null;
 
         const refresh = async () => {
@@ -27,11 +28,15 @@ export default function NextVisitSummary() {
                 if (result.error && !missingSession) throw result.error;
                 let local: VisitScheduleItem[] | null = null;
                 let localUnavailable = false;
+                let hasGuestVisits = false;
                 try {
+                    // The 진료 screen asks what to do with appointments written before signing in.
+                    hasGuestVisits = parseVisitScheduleList(localStorage.getItem(getVisitScheduleKey(null))).length > 0;
                     local = parseVisitScheduleCache(localStorage.getItem(getVisitScheduleKey(result.user?.id ?? null)));
                 } catch {
                     localUnavailable = true;
                 }
+                shownUserId = result.user?.id ?? null;
                 const resolved = resolveVisitSchedules(result.user?.user_metadata, local, result.metadataSource);
                 setVisits(resolved);
                 if (result.user && result.metadataSource === 'server' && hasSavedVisitSchedules(result.user.user_metadata)) {
@@ -41,7 +46,7 @@ export default function NextVisitSummary() {
                         // A fresh server result remains usable without a device cache.
                     }
                 }
-                setFailed(localUnavailable && !result.user);
+                setFailed(result.user ? hasGuestVisits || areVisitsUnknown(result.user.user_metadata, local, result.metadataSource ?? 'server') : localUnavailable);
                 setNow(new Date());
             } catch {
                 if (disposed || currentRequest !== requestId) return;
@@ -60,14 +65,15 @@ export default function NextVisitSummary() {
         };
 
         void refresh();
-        const subscription = supabase?.auth.onAuthStateChange((event) => {
-            // Clear the old account's summary before any asynchronous session lookup.
-            if (event === 'SIGNED_OUT' || event === 'SIGNED_IN') {
+        const subscription = supabase?.auth.onAuthStateChange((event, session) => {
+            // Clear the old account's summary before any asynchronous session lookup. The same
+            // account signs in again each time the app comes back to the front, so keep its card.
+            if (event === 'SIGNED_OUT' || (event === 'SIGNED_IN' && session?.user.id !== shownUserId)) {
                 requestId += 1;
                 setVisits([]);
                 setReady(false);
             }
-            if (event !== 'INITIAL_SESSION') queueRefresh();
+            if (isReasonToReload(event)) queueRefresh();
         }).data.subscription;
         const clock = setInterval(() => setNow(new Date()), 60_000);
         window.addEventListener('focus', queueRefresh);

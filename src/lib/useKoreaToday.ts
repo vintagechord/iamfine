@@ -10,9 +10,14 @@ export function useKoreaToday() {
         const refresh = () => setToday(koreaDateKey());
         const clock = setInterval(refresh, 60_000);
         window.addEventListener('focus', refresh);
+        window.addEventListener('pageshow', refresh);
+        // Phones pause timers in the background and may return without a focus event.
+        document.addEventListener('visibilitychange', refresh);
         return () => {
             clearInterval(clock);
             window.removeEventListener('focus', refresh);
+            window.removeEventListener('pageshow', refresh);
+            document.removeEventListener('visibilitychange', refresh);
         };
     }, []);
     return today;

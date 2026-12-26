@@ -3,7 +3,7 @@ import test from 'node:test';
 import type { CabinetMedication } from './medicationCabinet';
 
 const {
-    cabinetFromSchedules, cabinetToSavedFields, countForDays, daysShortBefore, doseOrder, hasMedicationCabinet, isMedicationDueOn,
+    addMedication, cabinetFromSchedules, cabinetToSavedFields, countForDays, daysShortBefore, describeSchedule, describeShortage, describeSupply, doseOrder, hasMedicationCabinet, isMedicationDueOn,
     lowSupplies, medicationSupply, readMedicationCabinet, readScheduleDetails, refillMedication,
 } = await import(new URL('./medicationCabinet.ts', import.meta.url).href) as typeof import('./medicationCabinet');
 
@@ -117,4 +117,55 @@ test('damaged saved values are repaired without inventing a supply', () => {
 test('checks within one meal run before food, after food, then bedtime', () => {
     const labels = ['자기 전', '저녁 식후', undefined, '저녁 식전'];
     assert.deepEqual([...labels].sort((a, b) => doseOrder(a) - doseOrder(b)), ['저녁 식전', '저녁 식후', '자기 전', undefined]);
+});
+
+test('a saved schedule row reads the same as the medicine screen', () => {
+    assert.equal(describeSchedule({ timing: 'dinner', timingLabel: '자기 전' }), '자기 전');
+    assert.equal(describeSchedule({ timing: 'breakfast', timingLabel: '아침 식전', weekday: 1 }), '월요일마다 아침 식전');
+    // Rows saved before meal relations existed only have the slot.
+    assert.equal(describeSchedule({ timing: 'dinner' }), '저녁');
+});
+
+test('weekly medicine is counted in weeks, because the days until the next gap are not pills', () => {
+    const weekly = medicine({ frequency: 'weekly', weekday: 1, stock: { count: 4, countedOn: '2026-12-07' } });
+    const left = (today: string) => describeSupply(weekly, medicationSupply(weekly, today)!);
+    assert.equal(left('2026-12-07'), '4주치 남았어요');
+    assert.equal(left('2026-12-28'), '1주치 남았어요');
+    assert.equal(left('2026-12-29'), '다 떨어졌어요');
+    assert.equal(medicationSupply(weekly, '2026-12-29')?.status, 'empty');
+    const two = medicine({ frequency: 'weekly', weekday: 1, amount: 2, stock: { count: 3, countedOn: '2026-12-07' } });
+    assert.equal(describeSupply(two, medicationSupply(two, '2026-12-08')!), '다 떨어졌어요');
+    const twiceThatDay = medicine({ frequency: 'weekly', weekday: 1, doses: [{ slot: 'breakfast', scheduleId: 'a' }, { slot: 'dinner', scheduleId: 'b' }], stock: { count: 4, countedOn: '2026-12-07' } });
+    assert.equal(describeSupply(twiceThatDay, medicationSupply(twiceThatDay, '2026-12-07')!), '2주치 남았어요');
+
+    assert.equal(describeSupply(medicine(), medicationSupply(medicine(), '2026-12-24')!), '7일치 남았어요');
+    assert.equal(describeSupply(medicine(), medicationSupply(medicine(), '2027-01-10')!), '다 떨어졌어요');
+});
+
+test('only the doses due before the visit are missing', () => {
+    const short = (item: CabinetMedication, today: string, visit: string) => describeShortage(item, medicationSupply(item, today)!, visit, today);
+    const monday = medicine({ frequency: 'weekly', weekday: 1, stock: { count: 4, countedOn: '2026-12-07' } });
+    assert.equal(short(monday, '2026-12-29', '2027-01-04'), '');
+    assert.equal(short(monday, '2026-12-29', '2027-01-05'), '1주치 모자라요');
+    assert.equal(short(monday, '2026-12-29', '2027-01-08'), '1주치 모자라요');
+    assert.equal(short(monday, '2026-12-29', '2027-01-20'), '3주치 모자라요');
+    // This one ran out a week ago; the next dose is due on Friday, January 1.
+    const friday = medicine({ frequency: 'weekly', weekday: 5, stock: { count: 1, countedOn: '2026-12-11' } });
+    assert.equal(short(friday, '2026-12-26', '2026-12-31'), '');
+    assert.equal(short(friday, '2026-12-26', '2027-01-04'), '1주치 모자라요');
+    assert.equal(short(friday, '2026-12-25', '2026-12-31'), '1주치 모자라요');
+
+    assert.equal(short(medicine(), '2026-12-24', '2026-12-31'), '');
+    assert.equal(short(medicine(), '2026-12-24', '2027-01-03'), '3일치 모자라요');
+});
+
+test('a medicine entered again after a lost answer is there once', () => {
+    const arrived = medicine({ id: 'first', doses: [{ slot: 'breakfast', scheduleId: 'first:breakfast' }] });
+    const again = medicine({ id: 'second', doses: [{ slot: 'breakfast', scheduleId: 'second:breakfast' }] });
+    assert.deepEqual(addMedication([arrived], again, []), [arrived]);
+    assert.deepEqual(addMedication([], again, []), [again]);
+    const evening = { ...again, doses: [{ slot: 'dinner' as const, scheduleId: 'second:dinner' }] };
+    assert.deepEqual(addMedication([arrived], evening, []), [arrived, evening]);
+    // The list already shows the first one, so this is meant as a second.
+    assert.deepEqual(addMedication([arrived], again, [arrived]), [arrived, again]);
 });

@@ -1,13 +1,17 @@
 'use client';
 
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { getAuthSessionUser, hasSupabaseEnv, supabase, updateUserMetadataForSession } from '@/lib/supabaseClient';
+import { accountSaveQueue, readAccount } from '@/lib/accountMetadata';
+import { getAuthSessionUser, hasSupabaseEnv, isReasonToReload, retryLoad, supabase, updateUserMetadataForSession } from '@/lib/supabaseClient';
 import {
     areVisitScheduleListsSame,
+    areVisitsUnknown,
+    findMissingVisits,
     getVisitScheduleKey,
     hasSavedVisitSchedules,
     normalizeVisitScheduleList,
     parseVisitScheduleCache,
+    parseVisitScheduleList,
     resolveVisitSchedules,
     type VisitScheduleItem,
 } from '@/lib/visitSchedules';
@@ -40,6 +44,10 @@ function writeLocalValue(key: string, value: string) {
     try { localStorage.setItem(key, value); return true; } catch { return false; }
 }
 
+function removeLocalValue(key: string) {
+    try { localStorage.removeItem(key); } catch { /* The same list is offered again at worst. */ }
+}
+
 /**
  * Appointments for the signed-in account, or for this device when signed out.
  * accountRevision changes with the account so an open form can be discarded.
@@ -47,7 +55,10 @@ function writeLocalValue(key: string, value: string) {
 export function useVisitSchedules() {
     const [ready, setReady] = useState(false);
     const [failed, setFailed] = useState(false);
+    const [signedOut, setSignedOut] = useState(false);
     const [visits, setVisits] = useState<VisitScheduleItem[]>([]);
+    /** Written on this device before signing in. They may be old or someone else's, so the person decides. */
+    const [guestVisits, setGuestVisits] = useState<VisitScheduleItem[]>([]);
     const [metadata, setMetadata] = useState<unknown>(null);
     const [accountRevision, setAccountRevision] = useState(0);
     const accountRef = useRef<{ userId: string | null | undefined; revision: number; ready: boolean; mounted: boolean }>({
@@ -62,18 +73,20 @@ export function useVisitSchedules() {
     }, []);
 
     /** Items on success, false when it can be retried, null when the account changed. */
-    const syncToAccount = useCallback(async (
+    const syncToAccount = useCallback((
         update: (current: VisitScheduleItem[]) => VisitScheduleItem[],
         account: VisitAccount,
         /** On-screen items to start from when the account has no saved list yet. */
         unsaved: VisitScheduleItem[],
         migration = false
-    ): Promise<{ items: VisitScheduleItem[] } | false | null> => {
-        if (!isCurrentAccount(account)) return null;
+    ) => accountSaveQueue.enqueue(async (): Promise<{ items: VisitScheduleItem[] } | false | null> => {
+        // Leaving this screen must not cancel what was just saved here. The account itself is checked below.
+        const isDropped = () => accountRef.current.mounted && !isCurrentAccount(account);
+        if (isDropped()) return null;
         if (!account.userId || !supabase) return false;
         try {
             const { user, error, metadataSource } = await getAuthSessionUser();
-            if (!isCurrentAccount(account)) return null;
+            if (isDropped()) return null;
             if (error && !isMissingAuthSession(error)) return false;
             if (!user || user.id !== account.userId) {
                 changeAccountRef.current(user?.id ?? null);
@@ -82,7 +95,7 @@ export function useVisitSchedules() {
             // Session metadata can be old; writing it back would undo newer changes.
             if (metadataSource === 'session') return false;
             const { data: sessionData, error: sessionError } = await supabase.auth.getSession();
-            if (!isCurrentAccount(account)) return null;
+            if (isDropped()) return null;
             if (sessionError && !isMissingAuthSession(sessionError)) return false;
             if (sessionData.session?.user.id !== account.userId) {
                 changeAccountRef.current(sessionData.session?.user.id ?? null);
@@ -96,7 +109,7 @@ export function useVisitSchedules() {
                 sessionData.session.access_token,
                 buildUpdatedUserMetadata(user.user_metadata, items)
             );
-            if (!isCurrentAccount(account)) return null;
+            if (isDropped()) return null;
             if (updateError || !updatedUser) return false;
             if (updatedUser.id !== account.userId) {
                 changeAccountRef.current(updatedUser.id);
@@ -104,9 +117,9 @@ export function useVisitSchedules() {
             }
             return { items };
         } catch {
-            return isCurrentAccount(account) ? false : null;
+            return isDropped() ? null : false;
         }
-    }, [isCurrentAccount]);
+    }), [isCurrentAccount]);
 
     useEffect(() => {
         accountRef.current.mounted = true;
@@ -117,24 +130,31 @@ export function useVisitSchedules() {
             setAccountRevision(accountRef.current.revision);
             setReady(false);
             setFailed(false);
+            setSignedOut(false);
             setVisits([]);
+            setGuestVisits([]);
             setMetadata(null);
         };
 
         const load = async () => {
-            const revision = accountRef.current.revision;
+            let revision = accountRef.current.revision;
             try {
                 const { user, error, metadataSource = 'server' } = hasSupabaseEnv && supabase
-                    ? await getAuthSessionUser()
+                    ? await readAccount(() => { if (accountRef.current.mounted) queueReload(); })
                     : { user: null, error: null, metadataSource: 'server' as const };
                 if (!accountRef.current.mounted || revision !== accountRef.current.revision) return;
                 if (error && !isMissingAuthSession(error)) throw error;
                 const userId = user?.id ?? null;
                 if (accountRef.current.userId !== userId) beginAccount(userId);
-                const account = { userId, revision: accountRef.current.revision };
+                revision = accountRef.current.revision;
+                const account = { userId, revision };
+                // The copy on this device says nothing newer than the list that is already on screen.
+                if (metadataSource === 'session' && accountRef.current.ready) return;
                 const localCache = parseVisitScheduleCache(readLocalValue(getVisitScheduleKey(userId)));
                 let resolved = localCache ?? [];
+                let offered: VisitScheduleItem[] = [];
                 if (user) {
+                    if (areVisitsUnknown(user.user_metadata, localCache, metadataSource)) throw new Error('The appointments could not be read.');
                     const localVisits = resolved;
                     resolved = resolveVisitSchedules(user.user_metadata, localCache, metadataSource);
                     if (metadataSource === 'server' && !hasSavedVisitSchedules(user.user_metadata) && localVisits.length > 0) {
@@ -143,19 +163,26 @@ export function useVisitSchedules() {
                         if (!isCurrentAccount(account) || result === null) return;
                         if (result) resolved = result.items;
                     }
+                    const written = parseVisitScheduleList(readLocalValue(getVisitScheduleKey(null)));
+                    if (metadataSource === 'server' && written.length > 0) {
+                        offered = findMissingVisits(resolved, written);
+                        if (offered.length === 0) removeLocalValue(getVisitScheduleKey(null));
+                    }
                     if (metadataSource === 'server' && (localCache === null || !areVisitScheduleListsSame(localVisits, resolved))) {
                         writeLocalValue(getVisitScheduleKey(user.id), JSON.stringify(resolved));
                     }
                 }
                 if (!isCurrentAccount(account)) return;
                 setVisits(resolved);
+                setGuestVisits(offered);
                 setMetadata(user?.user_metadata ?? null);
+                setSignedOut(hasSupabaseEnv && !user);
+                setFailed(false);
                 accountRef.current.ready = true;
                 setReady(true);
             } catch {
-                if (!accountRef.current.mounted || revision !== accountRef.current.revision) return;
-                accountRef.current.ready = false;
-                setReady(false);
+                // A list that is already on screen stays there when it could not be read again.
+                if (!accountRef.current.mounted || revision !== accountRef.current.revision || accountRef.current.ready) return;
                 setFailed(true);
             }
         };
@@ -180,6 +207,9 @@ export function useVisitSchedules() {
             if (event === 'SIGNED_OUT' || nextUserId !== accountRef.current.userId) {
                 // Clear the previous account synchronously; session reads run outside this callback.
                 changeAccountRef.current(nextUserId);
+            } else if ((event === 'SIGNED_IN' || event === 'TOKEN_REFRESHED') && isReasonToReload(event)) {
+                // Sent when the app comes back to the front; another device may have changed the list.
+                queueReload();
             }
         }).data.subscription;
         return () => {
@@ -199,20 +229,27 @@ export function useVisitSchedules() {
         let items: VisitScheduleItem[];
         if (account.userId) {
             const result = await syncToAccount(update, account, visits);
-            if (!isCurrentAccount(account) || result === null) return null;
-            if (result === false) return false;
+            if (!result) return result;
             items = result.items;
             writeLocalValue(getVisitScheduleKey(account.userId), JSON.stringify(items));
         } else {
             items = normalizeVisitScheduleList(update(visits));
             if (!writeLocalValue(getVisitScheduleKey(null), JSON.stringify(items))) return false;
         }
-        setVisits(items);
         window.dispatchEvent(new Event('iamfine:visits-changed'));
+        if (!isCurrentAccount(account)) return null;
+        setVisits(items);
         return true;
     }, [isCurrentAccount, syncToAccount, visits]);
 
-    const reload = useCallback(() => reloadRef.current(), []);
+    /** Once they are in the account, or not wanted, this device keeps none. Taking that back puts them here again. */
+    const keepGuestVisits = useCallback((items: VisitScheduleItem[]) => {
+        if (items.length > 0) writeLocalValue(getVisitScheduleKey(null), JSON.stringify(items));
+        else removeLocalValue(getVisitScheduleKey(null));
+        setGuestVisits(items);
+    }, []);
 
-    return { ready, failed, visits, metadata, accountRevision, save, reload };
+    const reload = useCallback(() => retryLoad(() => reloadRef.current()), []);
+
+    return { ready, failed, signedOut, visits, guestVisits, metadata, accountRevision, save, keepGuestVisits, reload };
 }

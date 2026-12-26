@@ -177,6 +177,12 @@ export function describeDoseTime(slot: DoseSlot, meal: MealRelation) {
     return `${label} ${meal === 'before' ? '식전' : '식후'}`;
 }
 
+/** How a saved schedule row reads, in the same words as the medicine screen. */
+export function describeSchedule({ timing, timingLabel, weekday }: Pick<MedicationScheduleEntry, 'timing' | 'timingLabel' | 'weekday'>) {
+    const time = timingLabel ?? DOSE_SLOTS.find((option) => option.value === timing)!.label;
+    return weekday === undefined ? time : `${WEEKDAY_LABELS[weekday]}요일마다 ${time}`;
+}
+
 /** Values derived for the meal screens; as-needed medicine has no daily check. */
 export function cabinetToSavedFields(cabinet: readonly CabinetMedication[]) {
     const medicationSchedules: MedicationScheduleEntry[] = cabinet
@@ -216,6 +222,10 @@ function amountPerDoseDay(item: CabinetMedication) {
     return item.amount * item.doses.length;
 }
 
+function doseDaysLeft(item: CabinetMedication, remaining: number) {
+    return Math.floor(remaining / amountPerDoseDay(item) + 1e-9);
+}
+
 /** How many units a prescription of this many days contains. */
 export function countForDays(item: CabinetMedication, days: number) {
     if (item.frequency === 'as_needed') return 0;
@@ -251,7 +261,7 @@ export function medicationSupply(item: CabinetMedication, todayKey: string): Med
         remaining,
         daysLeft,
         lastDay: daysLeft > 0 ? dateKeyOf(firstMissing - 1) : null,
-        status: daysLeft === 0 ? 'empty' : daysLeft <= LOW_SUPPLY_DAYS ? 'low' : 'ok',
+        status: doseDaysLeft(item, remaining) === 0 ? 'empty' : daysLeft <= LOW_SUPPLY_DAYS ? 'low' : 'ok',
     };
 }
 
@@ -261,12 +271,40 @@ export function refillMedication(item: CabinetMedication, addedCount: number, to
     return { ...item, stock: { count: clampCount(left + Math.max(0, addedCount)), countedOn: todayKey } };
 }
 
+/**
+ * The very same medicine is not added again: its first saving can have arrived although it was told as failed.
+ * Next to one that the list already showed (`listed`) it is a second one.
+ */
+export function addMedication(items: CabinetMedication[], added: CabinetMedication, listed: CabinetMedication[]) {
+    const content = (item: CabinetMedication) => JSON.stringify([
+        item.name, item.purpose, item.frequency, item.weekday, item.doses.map(({ slot }) => slot),
+        item.meal, item.amount, item.unit, item.stock?.count, item.stock?.countedOn,
+    ]);
+    const isListed = ({ id }: CabinetMedication) => listed.some((item) => item.id === id);
+    return items.some((item) => !isListed(item) && content(item) === content(added)) ? items : [...items, added];
+}
+
 /** Days without medicine before the visit; 0 when it lasts until the visit day. */
 export function daysShortBefore(supply: MedicationSupply, visitDate: string, todayKey: string) {
     const visit = dayNumber(visitDate);
     const today = dayNumber(todayKey);
     if (visit === null || today === null || visit <= today) return 0;
     return Math.max(0, visit - today - supply.daysLeft);
+}
+
+/** Weekly medicine is told in weeks: "6일치" would sound like six pills when none are left. */
+export function describeSupply(item: CabinetMedication, supply: MedicationSupply) {
+    if (supply.status === 'empty') return '다 떨어졌어요';
+    return item.frequency === 'weekly' ? `${doseDaysLeft(item, supply.remaining)}주치 남았어요` : `${supply.daysLeft}일치 남았어요`;
+}
+
+/** What is missing before the visit; empty when it lasts. Weekly medicine is only missed on its own weekday. */
+export function describeShortage(item: CabinetMedication, supply: MedicationSupply, visitDate: string, todayKey: string) {
+    const days = daysShortBefore(supply, visitDate, todayKey);
+    if (item.frequency !== 'weekly') return days > 0 ? `${days}일치 모자라요` : '';
+    const weeks = Array.from({ length: days }, (_, index) => dayNumber(visitDate)! - 1 - index)
+        .filter((day) => weekdayOf(day) === item.weekday).length;
+    return weeks > 0 ? `${weeks}주치 모자라요` : '';
 }
 
 export function lowSupplies(cabinet: readonly CabinetMedication[], todayKey: string) {

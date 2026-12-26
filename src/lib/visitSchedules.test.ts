@@ -1,6 +1,6 @@
 import { strict as assert } from 'node:assert';
 import test from 'node:test';
-import { buildMonthGrid, dateLeafParts, formatVisitCountdown, formatVisitScheduleDday, getVisitKind, getVisitTitle, hasPreparation, shiftDateKey, splitVisits, togglePreparation, getUpcomingVisit, mergeVisitScheduleLists, parseVisitScheduleCache, parseVisitScheduleList, readIamfineVisitSchedules, resolveVisitSchedules, type VisitScheduleItem } from './visitSchedules.ts';
+import { buildMonthGrid, dateLeafParts, findMissingVisits, formatVisitCountdown, formatVisitScheduleDday, getVisitKind, getVisitTitle, hasPreparation, shiftDateKey, splitVisits, togglePreparation, getUpcomingVisit, mergeVisitScheduleLists, parseVisitScheduleCache, parseVisitScheduleList, readIamfineVisitSchedules, resolveVisitSchedules, type VisitScheduleItem } from './visitSchedules.ts';
 
 const visit = (id: string, visitDate: string, visitTime = ''): VisitScheduleItem => ({
     id, visitDate, visitTime, hospitalName: '검수 병원', treatmentNote: '정기 진료', preparationNote: '', createdAt: '2026-09-01T00:00:00Z',
@@ -107,4 +107,33 @@ test('preparation taps keep typed notes and turn off cleanly', () => {
     assert.equal(hasPreparation('금식 아님', '금식'), false);
     assert.equal(togglePreparation(on, '금식'), typed);
     assert.equal(togglePreparation('금식', '금식'), '');
+});
+
+test('appointments written before signing in are offered until the account has them', () => {
+    const base = { visitTime: '10:00', hospitalName: '가나내과', treatmentNote: '진료', preparationNote: '', createdAt: '2027-01-01T00:00:00Z' };
+    const account = [{ ...base, id: 'a', visitDate: '2027-01-08' }];
+    const offered = (guest: VisitScheduleItem[]) => findMissingVisits(account, guest).map(({ id }) => id);
+    assert.deepEqual(offered([{ ...base, id: 'g', visitDate: '2027-01-20' }]), ['g']);
+    // Already added, or typed again after signing in.
+    assert.deepEqual(offered([account[0], { ...account[0], id: 'again', createdAt: '2027-01-02T00:00:00Z' }]), []);
+    // Another hospital at the same time, and something to prepare that the account does not say.
+    assert.deepEqual(offered([{ ...account[0], id: 'other', hospitalName: '다라안과' }, { ...account[0], id: 'fasting', preparationNote: '금식' }]), ['other', 'fasting']);
+});
+
+test('검사 and 진료 with the same words are two appointments, and older ones that do not name the kind match either', () => {
+    const unnamed = visit('unnamed', '2027-01-08');
+    const [test, other] = [{ ...unnamed, id: 'test', kind: 'test' as const }, { ...unnamed, id: 'other', kind: 'other' as const }];
+    assert.deepEqual(findMissingVisits([test], [other]), [other]);
+    assert.deepEqual(findMissingVisits([other], [unnamed]), []);
+    assert.deepEqual(findMissingVisits([unnamed], [other]), []);
+});
+
+test('a second appointment just like the one on the list is added, one the list does not show yet is not', () => {
+    const first = visit('first', '2027-01-08');
+    const second = { ...first, id: 'second' };
+    assert.deepEqual(findMissingVisits([first], [second], [first]), [second]);
+    // Entered again because the first saving was told as failed, although it had arrived.
+    assert.deepEqual(findMissingVisits([first], [second], []), []);
+    // The same entry is never there twice.
+    assert.deepEqual(findMissingVisits([first], [first], [first]), []);
 });

@@ -17,6 +17,7 @@ import {
     type DoseSlot,
     type MealRelation,
 } from '@/lib/medicationCabinet';
+import { ignoreRepeatedTap } from '@/lib/repeatedTap';
 import { dateLeafParts } from '@/lib/visitSchedules';
 import styles from '@/app/medicine/medicine.module.css';
 
@@ -45,7 +46,7 @@ function readCount(value: string) {
 function untilText(item: CabinetMedication, todayKey: string) {
     const supply = medicationSupply(item, todayKey);
     if (!supply) return '';
-    return supply.lastDay ? `${formatDay(supply.lastDay)}까지 드실 수 있어요` : '하루치가 안 돼요';
+    return supply.status !== 'empty' && supply.lastDay ? `${formatDay(supply.lastDay)}까지 드실 수 있어요` : '하루치가 안 돼요';
 }
 
 type SheetBaseProps = { todayKey: string; saving: boolean; error: string; onClose: () => void };
@@ -158,7 +159,7 @@ export function MedicineSheet({ initial, todayKey, saving, error, onSave, onDele
                             <button type="button" className="uiButton uiButton--danger" disabled={saving} onClick={onDelete}>지우기</button>
                             <button type="button" className="uiButton" disabled={saving} onClick={() => setConfirmingDelete(false)}>그대로 두기</button>
                         </>
-                    ) : <button type="button" className="uiButton uiButton--ghost" disabled={saving} onClick={() => setConfirmingDelete(true)}>이 약 지우기</button>}
+                    ) : <button type="button" className="uiButton uiButton--ghost" disabled={saving} onClick={() => { ignoreRepeatedTap(); setConfirmingDelete(true); }}>이 약 지우기</button>}
                 </div>
             )}
         </Sheet>

@@ -4,6 +4,7 @@ import { Ellipsis, Microscope, Pill, Stethoscope, Syringe } from 'lucide-react';
 import { useState } from 'react';
 import Sheet from '@/components/Sheet';
 import TapField from '@/components/TapField';
+import { ignoreRepeatedTap } from '@/lib/repeatedTap';
 import {
     dateLeafParts,
     formatVisitScheduleTime,
@@ -18,7 +19,7 @@ import {
 } from '@/lib/visitSchedules';
 import styles from '@/app/schedule/schedule.module.css';
 
-export type VisitDraft = Pick<VisitScheduleItem, 'visitDate' | 'visitTime' | 'hospitalName' | 'treatmentNote' | 'preparationNote'> & { kind: VisitKind };
+export type VisitDraft = Pick<VisitScheduleItem, 'id' | 'visitDate' | 'visitTime' | 'hospitalName' | 'treatmentNote' | 'preparationNote'> & { kind: VisitKind };
 
 const KIND_ICONS: Record<VisitKind, typeof Stethoscope> = {
     clinic: Stethoscope, test: Microscope, treatment: Syringe, pharmacy: Pill, other: Ellipsis,
@@ -46,6 +47,8 @@ type VisitSheetProps = {
 };
 
 export default function VisitSheet({ initial, editing, todayKey, hospitals, saving, error, onSave, onDelete, onClose }: VisitSheetProps) {
+    // One id per opened sheet, so pressing 저장 again after a lost reply cannot add a second appointment.
+    const [id] = useState(() => initial.id ?? `visit-${crypto.randomUUID()}`);
     const [kind, setKind] = useState<VisitKind>(() => getVisitKind({ kind: initial.kind, treatmentNote: initial.treatmentNote ?? '' }));
     const [note, setNote] = useState(() => VISIT_KINDS.some(({ label }) => label === initial.treatmentNote) ? '' : initial.treatmentNote ?? '');
     const [date, setDate] = useState(initial.visitDate ?? '');
@@ -68,7 +71,7 @@ export default function VisitSheet({ initial, editing, todayKey, hospitals, savi
     const save = () => {
         if (!date || saving) return;
         onSave({
-            kind, visitDate: date, visitTime: time, hospitalName: hospital.trim(),
+            id, kind, visitDate: date, visitTime: time, hospitalName: hospital.trim(),
             treatmentNote: note.trim() || kindLabel, preparationNote: preparation.trim(),
         });
     };
@@ -133,7 +136,7 @@ export default function VisitSheet({ initial, editing, todayKey, hospitals, savi
                             <button type="button" className="uiButton" disabled={saving} onClick={() => setConfirmingDelete(false)}>그대로 두기</button>
                         </>
                     ) : (
-                        <button type="button" className="uiButton uiButton--ghost" disabled={saving} onClick={() => setConfirmingDelete(true)}>이 일정 지우기</button>
+                        <button type="button" className="uiButton uiButton--ghost" disabled={saving} onClick={() => { ignoreRepeatedTap(); setConfirmingDelete(true); }}>이 일정 지우기</button>
                     )}
                 </div>
             )}
