@@ -80,11 +80,12 @@ test('sushi and raw fish places are not suggested, whether the kind or the name 
     const rows = [
         ['봄날식탁', '초밥,롤'], ['봄날뷔페', '일식,초밥뷔페'], ['봄날바다', '생선회'], ['스시봄날', '일식당'], ['봄날초밥 종로점', '일식당'], ['봄날횟집', '해물,생선요리'],
         ['봄날고등어', '생선구이'], ['봄날우동', '일식당'], ['봄날갈치', '해물,생선요리'], ['회화나무집', '한식'],
+        ['봄날약초밥상', '한식'], ['속초밥집', '백반,가정식'], ['돈까스시대', '돈가스'],
     ];
     const html = rows.map(([name, kind], index) => `<a href="https://m.place.naver.com/restaurant/${index + 1}"><span>${name}</span><span>${kind}</span></a>`).join('')
         + '<a href="https://map.naver.com/p/entry/place/50"><div><div><span>봄날어시장</span></div></div><div><span>생선회</span><span>부산 해운대구 중동</span></div></a>'
         + '<a href="https://map.naver.com/p/entry/place/51"><div><div><span>봄날돈가스</span></div></div><div>예약하면 초밥 1접시 쿠폰</div><div><span>돈가스</span><span>부산 해운대구 중동</span></div></a>';
-    assert.deepEqual(parseVerifiedRestaurantPlaces(html).map(({ name }) => name), ['봄날고등어', '봄날우동', '봄날갈치', '회화나무집', '봄날돈가스']);
+    assert.deepEqual(parseVerifiedRestaurantPlaces(html).map(({ name }) => name), ['봄날고등어', '봄날우동', '봄날갈치', '회화나무집', '봄날약초밥상', '속초밥집', '돈까스시대', '봄날돈가스']);
 });
 
 test('same-named branches keep separate place IDs and unrelated partial-token mentions are not evidence', () => {
