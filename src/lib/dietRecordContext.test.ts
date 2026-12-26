@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import type { MealRecordItem, MealRecordLog } from './dietRecordContext';
 
-const { buildDietRecordContext, applyMealRecordGuidance } = await import(new URL('./dietRecordContext.ts', import.meta.url).href) as typeof import('./dietRecordContext');
+const { buildDietRecordContext, applyMealRecordGuidance, recordsLowIntake, mergeNewerLog, withPlannedUntouchedMeals } = await import(new URL('./dietRecordContext.ts', import.meta.url).href) as typeof import('./dietRecordContext');
 const { generatePlanForDate } = await import(new URL('./dietEngine.ts', import.meta.url).href) as typeof import('./dietEngine');
 const item = (name: string, state: Partial<MealRecordItem> = {}): MealRecordItem => ({ name, eaten: true, ...state });
 const emptyPattern = {
@@ -121,4 +121,66 @@ test('readonly partial page logs are accepted and inputs remain unchanged across
     const first = buildDietRecordContext(logs, '2026-09-07');
     assert.deepEqual(buildDietRecordContext(logs, '2026-09-07'), first);
     assert.equal(log.meals.lunch[0], food);
+});
+
+const untouched = (name: string): MealRecordItem => ({ name, eaten: false });
+const dayLog = (breakfast: MealRecordItem[], lunch: MealRecordItem[]) => ({
+    meals: { breakfast, lunch, dinner: [untouched('쌀죽')], snack: [untouched('배')] }, memo: '메모', medicationTakenIds: ['medicine-1'],
+});
+
+test('meals nobody marked follow the changed plan while marked meals stay as recorded', () => {
+    const saved = dayLog([item('두부조림'), untouched('무나물')], [untouched('두부찜'), untouched('시금치나물')]);
+    const planned = dayLog([untouched('달걀찜')], [untouched('닭죽'), untouched('애호박볶음')]);
+    const result = withPlannedUntouchedMeals(saved, planned);
+    assert.deepEqual(result.meals.breakfast, [item('두부조림'), untouched('무나물')]);
+    assert.deepEqual(result.meals.lunch, [untouched('닭죽'), untouched('애호박볶음')]);
+    assert.equal(result.memo, '메모');
+    assert.deepEqual(result.medicationTakenIds, ['medicine-1']);
+});
+
+test('a skipped meal or a food the person added counts as marked', () => {
+    const skipped = [item('두부찜', { eaten: false, notEaten: true })];
+    const added = [untouched('두부찜'), item('집에서 만든 죽', { eaten: false, isManual: true })];
+    const result = withPlannedUntouchedMeals(dayLog(skipped, added), dayLog([untouched('달걀찜')], [untouched('닭죽')]));
+    assert.deepEqual(result.meals.breakfast, skipped);
+    assert.deepEqual(result.meals.lunch, added);
+});
+
+test('an unchanged plan returns the same record so nothing is saved again', () => {
+    const saved = dayLog([item('두부조림')], [untouched('닭죽')]);
+    assert.equal(withPlannedUntouchedMeals(saved, dayLog([untouched('달걀찜')], [untouched('닭죽')])), saved);
+});
+
+test('only a day with food marks can count as a day of eating little', () => {
+    const meal = (...marks: Array<'eaten' | 'skipped' | 'blank'>) => marks.map((mark, index) => ({
+        name: `음식${index}`, eaten: mark === 'eaten', notEaten: mark === 'skipped',
+    }));
+    assert.equal(recordsLowIntake(undefined), false);
+    assert.equal(recordsLowIntake({ meals: {} }), false);
+    // Ticking a medicine or writing a note also creates that day's record.
+    assert.equal(recordsLowIntake({ meals: { breakfast: meal('blank', 'blank'), dinner: meal('blank') }, medicationTakenIds: ['a'], memo: '메모' }), false);
+    assert.equal(recordsLowIntake({ meals: { breakfast: meal('eaten', 'blank'), dinner: meal('eaten') } }), true);
+    assert.equal(recordsLowIntake({ meals: { breakfast: meal('skipped', 'skipped') } }), true);
+    assert.equal(recordsLowIntake({ meals: { breakfast: meal('eaten', 'eaten'), dinner: meal('eaten') } }), false);
+});
+
+test('a newer record from another tab keeps every meal and medicine check that was not changed here', () => {
+    const food = (name: string, eaten = false) => ({ name, eaten });
+    const planned = { breakfast: [food('귀리죽')], lunch: [food('비빔밥')], dinner: [food('된장국')], snack: [] };
+    const before = { meals: planned, memo: '', medicationTakenIds: ['old'] };
+    const newer = { meals: { ...planned, breakfast: [food('귀리죽', true)] }, memo: '아침 산책', medicationTakenIds: ['old', 'morning'] };
+    const here = { meals: { ...planned, dinner: [food('된장국', true)] }, memo: '', medicationTakenIds: ['evening'] };
+
+    const merged = mergeNewerLog(before, here, newer);
+    assert.deepEqual(merged.meals.breakfast, [food('귀리죽', true)]);
+    assert.deepEqual(merged.meals.dinner, [food('된장국', true)]);
+    assert.equal(merged.memo, '아침 산책');
+    assert.deepEqual([...merged.medicationTakenIds].sort(), ['evening', 'morning']);
+
+    // The first record of the day here: only the meal marked on this screen is this screen's.
+    assert.deepEqual(mergeNewerLog(undefined, { ...here, medicationTakenIds: [] }, newer).meals, merged.meals);
+    // A mark taken back here stays taken back.
+    const undone = mergeNewerLog({ ...before, meals: here.meals }, before, { ...newer, meals: { ...newer.meals, dinner: [food('된장국', true)] } });
+    assert.deepEqual(undone.meals.dinner, [food('된장국')]);
+    assert.deepEqual(undone.meals.breakfast, [food('귀리죽', true)]);
 });

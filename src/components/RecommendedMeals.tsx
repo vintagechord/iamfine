@@ -12,7 +12,8 @@ import type { ConcernHighlight } from '@/lib/healthConcerns';
 type RecommendedMealsProps = {
     plan: DayPlan;
     dateLabel: string;
-    recordDate?: string;
+    /** Where a meal is recorded; omitted for days that cannot be recorded yet. */
+    recordHrefFor?: (slot: MealSlot) => string;
     recordedSlots?: Partial<Record<MealSlot, boolean>>;
     medicationsBySlot: Partial<Record<MealSlot, MedicationChecklistItem[]>>;
     onMedicationTakenChange?: (id: string, taken: boolean) => void;
@@ -35,7 +36,7 @@ function isOutsideDialog(dialog: HTMLDialogElement, clientX: number, clientY: nu
     return clientX < bounds.left || clientX > bounds.right || clientY < bounds.top || clientY > bounds.bottom;
 }
 
-export default function RecommendedMeals({ plan, dateLabel, recordDate, recordedSlots, medicationsBySlot, onMedicationTakenChange, medicationNotice, medicationError, highlightsFor, renderPortions, renderNutrition }: RecommendedMealsProps) {
+export default function RecommendedMeals({ plan, dateLabel, recordHrefFor, recordedSlots, medicationsBySlot, onMedicationTakenChange, medicationNotice, medicationError, highlightsFor, renderPortions, renderNutrition }: RecommendedMealsProps) {
     const [selectedSlot, setSelectedSlot] = useState<(typeof MEALS)[number]['slot']>('breakfast');
     const [isOpen, setIsOpen] = useState(false);
     const dialogRef = useRef<HTMLDialogElement>(null);
@@ -209,9 +210,9 @@ export default function RecommendedMeals({ plan, dateLabel, recordDate, recorded
                             error={medicationError}
                         />
                     </div>
-                    {recordDate && <footer className="mealDialogFooter">
+                    {recordHrefFor && <footer className="mealDialogFooter">
                         <Link
-                            href={`/diet?view=record&date=${recordDate}&meal=${selectedSlot}`}
+                            href={recordHrefFor(selectedSlot)}
                             onClick={() => dialogRef.current?.close()}
                             className="uiButton uiButton--primary"
                         >

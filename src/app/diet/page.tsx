@@ -12,10 +12,13 @@ import {
     getStageFoodGuides,
     mealItemsFromSuggestion,
     mealTypeLabel,
+    notesKeptByPlan,
     applyDinnerCarbSafety,
     optimizePlanByMedications,
     optimizePlanByUserContext,
     optimizePlanByPreference,
+    dishPreferenceNotes,
+    missingDishNote,
     PREFERENCE_OPTIONS,
     type DayPlan,
     type MealSlot,
@@ -28,10 +31,16 @@ import { searchFoods, normalizeFoodQuery, type FoodSearchResult } from '@/lib/fo
 import { applyFoodPersonalization, describeFoodPersonalization, hasRenalDietRestrictions, matchesAvoidedIngredient, parseFoodPersonalization, readFoodPersonalization, type AvoidedIngredient } from '@/lib/personalization';
 import { parseAdditionalConditionsFromUnknown, type AdditionalCondition } from '@/lib/additionalConditions';
 import { describeCondition, detectHealthConcerns, HEALTH_CONCERNS, mealConcernHighlights } from '@/lib/healthConcerns';
-import { doseOrder, hasMedicationCabinet, isMedicationDueOn, lowSupplies, readMedicationCabinet, readScheduleDetails, type CabinetMedication } from '@/lib/medicationCabinet';
-import { getAuthSessionUser, hasSupabaseEnv, supabase, updateUserMetadataForSession } from '@/lib/supabaseClient';
-import { createSerialLogSaveQueue, isEditableMedicationDate, withMedicationTaken } from '@/lib/medicationLog';
-import { applyMealRecordGuidance, buildDietRecordContext } from '@/lib/dietRecordContext';
+import { describeSupply, doseOrder, hasMedicationCabinet, isMedicationDueOn, lowSupplies, readMedicationCabinet, readScheduleDetails, type CabinetMedication } from '@/lib/medicationCabinet';
+import { accountSaveQueue, patchAccountMetadata } from '@/lib/accountMetadata';
+import { isSignedOut } from '@/lib/authErrors';
+import { getAuthSessionUser, hasSupabaseEnv, retryLoad, supabase } from '@/lib/supabaseClient';
+import { settleActiveStage } from '@/lib/treatmentStages';
+import { createSerialLogSaveQueue, isEditableMedicationDate, isMedicationTaken, withMedicationTaken } from '@/lib/medicationLog';
+import { clearPendingLogs, joinPendingLog, keepPendingLogs, lastChangedAt, readPendingLogs, sendPendingLogs, type PendingLog } from '@/lib/pendingLogs';
+import { useKoreaToday } from '@/lib/useKoreaToday';
+import { koreaDateKey } from '@/lib/visitSchedules';
+import { applyMealRecordGuidance, buildDietRecordContext, recordsLowIntake, withPlannedUntouchedMeals } from '@/lib/dietRecordContext';
 import HealthNewsFeed from '@/components/HealthNewsFeed';
 import NextVisitSummary from '@/components/NextVisitSummary';
 import DailyVerse from '@/components/DailyVerse';
@@ -151,6 +160,11 @@ const DIET_DAILY_LOGS_TABLE = 'diet_daily_logs';
 const USER_METADATA_NAMESPACE = 'iamfine';
 const DATE_KEY_PATTERN = /^\d{4}-\d{2}-\d{2}$/;
 const METADATA_DAILY_LOG_LIMIT = 60;
+const LOG_SAVE_FAILED_MESSAGE = '기록을 저장하지 못했어요.';
+const LOGIN_CHECK_MESSAGE = '로그인을 확인한 뒤 다시 저장해 주세요.';
+const CHECK_UNSENT_MESSAGE = '아직 저장하지 못했어요. 연결되면 저절로 저장돼요. 체크를 다시 눌러도 돼요.';
+/** Told until everything is saved, and not longer. */
+const isSaveError = (text: string) => text.startsWith(LOG_SAVE_FAILED_MESSAGE) || text === LOGIN_CHECK_MESSAGE;
 const RECORD_SAVE_SUCCESS_MESSAGE = '식사 기록을 저장했어요.';
 const RECORD_SAVE_SUCCESS_MESSAGE_LOCAL = '이 기기에 식사 기록을 저장했어요.';
 
@@ -451,19 +465,19 @@ const SUBSTITUTE_GROUPS: SubstituteGroup[] = [
     {
         id: 'vegetable',
         nutritionHint: '저열량 채소군',
-        keywords: ['브로콜리', '당근', '양배추', '버섯', '시금치', '오이', '샐러드', '채소'],
+        keywords: ['브로콜리', '당근', '배추', '버섯', '시금치', '오이', '샐러드', '채소', '나물'],
         options: ['브로콜리찜', '당근볶음', '양배추볶음', '버섯볶음', '시금치나물', '오이무침', '샐러드'],
     },
     {
         id: 'soup',
         nutritionHint: '국/수프군',
-        keywords: ['국', '수프', '탕', '미역', '된장', '콩나물'],
+        keywords: [],
         options: ['된장국', '미역국', '콩나물국', '채소수프'],
     },
     {
         id: 'snack',
         nutritionHint: '간식 과일·유제품군',
-        keywords: ['바나나', '사과', '배', '키위', '오렌지', '과일', '요거트', '두유', '견과'],
+        keywords: ['바나나', '사과', '배 조각', '키위', '오렌지', '과일', '요거트', '두유', '견과'],
         options: ['바나나', '사과', '배', '키위', '오렌지', '그릭요거트', '무가당 요거트', '두유', '견과류'],
     },
 ];
@@ -918,7 +932,7 @@ function parseMedicationSchedulesFromUnknown(raw: unknown) {
             ...readScheduleDetails(item),
         }))
         .filter((item) => {
-            const key = `${item.timing}|${'timingLabel' in item ? item.timingLabel : ''}|${item.category.toLowerCase()}|${item.name.toLowerCase()}`;
+            const key = `${item.timing}|${'timingLabel' in item ? item.timingLabel : ''}|${'weekday' in item ? item.weekday : ''}|${item.category.toLowerCase()}|${item.name.toLowerCase()}`;
             if (seen.has(key)) {
                 return false;
             }
@@ -1015,38 +1029,6 @@ function hasVolatileDietMetadata(raw: unknown) {
 
     const scoped = namespaced as Record<string, unknown>;
     return 'recentDietSignals' in scoped || 'dailyPreferences' in scoped || 'dailyLogs' in scoped;
-}
-
-function buildTrimmedDietMetadata(
-    raw: unknown,
-    patch: Partial<{
-        treatmentMeta: TreatmentMeta;
-        medications: string[];
-        medicationSchedules: MedicationSchedule[];
-        additionalConditions: AdditionalCondition[];
-    }>
-) {
-    const root =
-        raw && typeof raw === 'object' && !Array.isArray(raw)
-            ? (raw as Record<string, unknown>)
-            : ({} as Record<string, unknown>);
-    const existingNamespacedRaw = root[USER_METADATA_NAMESPACE];
-    const existingNamespaced =
-        existingNamespacedRaw && typeof existingNamespacedRaw === 'object' && !Array.isArray(existingNamespacedRaw)
-            ? (existingNamespacedRaw as Record<string, unknown>)
-            : {};
-    const stableNamespaced = { ...existingNamespaced };
-    delete stableNamespaced.recentDietSignals;
-    delete stableNamespaced.dailyPreferences;
-    delete stableNamespaced.dailyLogs;
-
-    return {
-        ...root,
-        [USER_METADATA_NAMESPACE]: {
-            ...stableNamespaced,
-            ...patch,
-        },
-    };
 }
 
 function isRecordObject(raw: unknown): raw is Record<string, unknown> {
@@ -1394,6 +1376,11 @@ function normalizeManualMealName(input: string) {
     return normalizeFoodQuery(input.replace(/\s+/g, ' '));
 }
 
+/** Keep what was typed, amounts included. Only " · " is reserved for portion labels. */
+function cleanMealName(input: string) {
+    return input.replace(/\s*·\s*/g, '·').replace(/\s+/g, ' ').trim();
+}
+
 function compactFoodText(input: string) {
     return input.toLowerCase().replace(/[^0-9a-zA-Z가-힣]/g, '');
 }
@@ -1403,16 +1390,15 @@ function searchManualFoodCandidates(query: string, candidates: string[], maxResu
 }
 
 function findSubstituteGroup(foodName: string, slot: MealSlot) {
-    const normalizedName = compactFoodText(stripPortionLabel(foodName));
+    const normalizedName = compactFoodText(stripPortionLabel(foodName).replace(/\([^)]*\)/g, ''));
     if (!normalizedName) {
         return null;
     }
 
-    if (slot === 'snack') {
-        const snackGroup = SUBSTITUTE_GROUPS.find((group) => group.id === 'snack');
-        if (snackGroup) {
-            return snackGroup;
-        }
+    // The ending names the dish: 버섯맑은국 is a soup, while 콩나물무침 is not.
+    const groupId = slot === 'snack' ? 'snack' : /(?:국|탕|찌개|전골|수프)$/.test(normalizedName) ? 'soup' : null;
+    if (groupId) {
+        return SUBSTITUTE_GROUPS.find((group) => group.id === groupId) ?? null;
     }
 
     return (
@@ -1642,8 +1628,49 @@ function recommendAdaptivePreferencesByRecentLogs(logs: Record<string, DayLog>, 
     return suggestions.slice(0, 4);
 }
 
+// Shared between visits: a save started while leaving finishes before the next load reads the account.
+const logSaveQueue = createSerialLogSaveQueue();
+
+type ServerLogRow = { log_payload: unknown; updated_at: string | null };
+
+/** A day is kept as text to compare it with what the account holds. */
+const parseSignature = (signature = 'null') => JSON.parse(signature) as DayLog | null;
+
+/** The day as it should be now: what was not sent from here together with what the account got meanwhile. */
+function joinWithServer(dateKey: string, pending: PendingLog, row: ServerLogRow | undefined) {
+    const log = parseDayLogFromUnknown(pending.log, dateKey);
+    const server = row ? parseDayLogFromUnknown(row.log_payload, dateKey) : null;
+    if (!log || !server) return log;
+    const [before, sent] = [pending.before, pending.sent].map((raw) => parseDayLogFromUnknown(raw, dateKey) ?? undefined);
+    return joinPendingLog({ log, before, sent, editedAt: pending.editedAt }, server, row?.updated_at);
+}
+
+/** Send what this device still holds. It never touches screen state, so it is safe after leaving. */
+function sendUnsentLogs(userId: string) {
+    return logSaveQueue.enqueue(() => sendPendingLogs(localStorage, userId, async (pending) => {
+        if (!supabase) return false;
+        const { data } = await supabase.auth.getSession();
+        if (data.session?.user.id !== userId) return false;
+        const { data: rows, error: readError } = await supabase
+            .from(DIET_DAILY_LOGS_TABLE)
+            .select('date_key, log_payload, updated_at')
+            .eq('user_id', userId)
+            .in('date_key', Object.keys(pending));
+        if (readError) return false;
+        const { error } = await supabase.from(DIET_DAILY_LOGS_TABLE).upsert(
+            Object.entries(pending).flatMap(([dateKey, item]) => {
+                const row = rows.find((saved) => saved.date_key === dateKey);
+                const log = joinWithServer(dateKey, item, row);
+                return log ? [{ user_id: userId, date_key: dateKey, log_payload: log, updated_at: lastChangedAt(item.editedAt, row?.updated_at) }] : [];
+            }),
+            { onConflict: 'user_id,date_key' }
+        );
+        return !error;
+    }));
+}
+
 export default function DietPage() {
-    const todayKey = formatDateKey(new Date());
+    const todayKey = useKoreaToday();
     const searchParams = useSearchParams();
     const router = useRouter();
 
@@ -1682,12 +1709,12 @@ export default function DietPage() {
         slot: MealSlot;
         itemId: string;
     } | null>(null);
-    const [newItemBySlot, setNewItemBySlot] = useState<Record<MealSlot, string>>({
-        breakfast: '',
-        lunch: '',
-        dinner: '',
-        snack: '',
-    });
+    // Typed but not added yet, by day and meal, so that it never ends up on another day.
+    const [typedFoods, setTypedFoods] = useState<Record<string, string>>({});
+    const newItemBySlot = useMemo(() => Object.fromEntries(
+        SLOT_ORDER.map((slot) => [slot, typedFoods[`${selectedDate}|${slot}`] ?? ''])
+    ) as Record<MealSlot, string>, [typedFoods, selectedDate]);
+    const foodAddRef = useRef<HTMLDetailsElement>(null);
 
     const [message, setMessage] = useState('');
     const [error, setError] = useState('');
@@ -1695,13 +1722,26 @@ export default function DietPage() {
     const [saveSuccessPopupOpen, setSaveSuccessPopupOpen] = useState(false);
     const [saveSuccessPopupMessage, setSaveSuccessPopupMessage] = useState('');
     const syncedLogSignaturesRef = useRef<Record<string, string>>({});
-    const saveQueueRef = useRef(createSerialLogSaveQueue());
+    /** Sent without an answer: the account may or may not hold it. The next reading tells. */
+    const sentLogsRef = useRef<Record<string, string>>({});
+    /** Dates this screen has put in the device's unsent records. */
+    const unsentDatesRef = useRef(new Set<string>());
     const accountRef = useRef<{ userId: string | null; revision: number; ready: boolean; mounted: boolean }>({
         userId: null, revision: 0, ready: false, mounted: false,
     });
+    /** Checks the account has not confirmed. They are kept and sent like a meal, but only show once they are confirmed. */
+    const medicationChecksRef = useRef(new Map<string, MedicationLogChange>());
+    /** When a box changed without being pressed just then. */
+    const shownByItselfRef = useRef(new Map<string, number>());
     const pendingMedicationRef = useRef(new Set<string>());
     const [pendingMedicationKeys, setPendingMedicationKeys] = useState<string[]>([]);
     const [medicationFeedback, setMedicationFeedback] = useState<Record<string, { notice?: string; error?: string }>>({});
+    const medicationListRef = useRef<HTMLDetailsElement>(null);
+    /** When the message above the save button last came or went, which moves this list below it. */
+    const medicationListMovedAtRef = useRef(0);
+    useEffect(() => {
+        if (medicationListRef.current) medicationListMovedAtRef.current = Date.now();
+    }, [error]);
     const saveSuccessPopupTimerRef = useRef<number | null>(null);
     const lastManualAddRef = useRef<{
         slot: MealSlot;
@@ -1710,6 +1750,8 @@ export default function DietPage() {
     } | null>(null);
 
     const openRecordView = searchParams.get('view') === 'record';
+    // The phone's back button leaves the record view while its dialog is open; close it too, or scrolling stays locked.
+    if (!openRecordView && showRecordPlanModal) setShowRecordPlanModal(false);
     const hasOpenDialog = Boolean(openRecipeSlot || showDietModeInfoModal || showRecordPlanModal);
     useEffect(() => {
         if (!hasOpenDialog) return;
@@ -1824,7 +1866,7 @@ export default function DietPage() {
                 return {
                     plan: reviewed.plan,
                     notes: Array.from(new Set([
-                        ...userContextAdjusted.notes,
+                        ...notesKeptByPlan(userContextAdjusted.notes, reviewed.plan),
                         ...reviewed.notes,
                         '신장 관련 정보가 있어 선호·복용 약에 따른 자동 메뉴 변경을 보류했어요. 식사와 약 복용 지침은 의료진과 확인해 주세요.',
                     ])),
@@ -1837,12 +1879,10 @@ export default function DietPage() {
                 validHeight && validWeight
                     ? Number((validWeight / Math.pow(validHeight / 100, 2)).toFixed(1))
                     : null;
-            const yesterdayLog = logs[offsetDateKey(dateKey, -1)];
-            const yesterdayEatenCount = yesterdayLog ? eatenTrackItems(yesterdayLog).length : 0;
             const lowAppetiteRisk =
                 foodPersonalization.symptoms.length > 0 ||
                 targetPreferences.includes('appetite_boost') ||
-                (yesterdayLog ? yesterdayEatenCount <= 2 : false);
+                recordsLowIntake(logs[offsetDateKey(dateKey, -1)]);
             const effectivePreferences = lowAppetiteRisk
                 ? targetPreferences.filter((preference) => preference !== 'weight_loss')
                 : targetPreferences;
@@ -1864,9 +1904,10 @@ export default function DietPage() {
             return {
                 plan: personalized.plan,
                 notes: [
-                    ...userContextAdjusted.notes,
+                    ...notesKeptByPlan(userContextAdjusted.notes, personalized.plan),
                     ...medicationAdjusted.notes,
                     ...preferenceAdjusted.notes,
+                    ...dishPreferenceNotes(personalized.plan, effectivePreferences),
                     ...personalized.notes,
                     ...(lowAppetiteRisk && targetPreferences.includes('weight_loss')
                         ? ['식사가 불편한 동안은 체중감량 선택을 적용하지 않아요.'] : []),
@@ -1962,10 +2003,10 @@ export default function DietPage() {
     const proposedTodayOptimization = useMemo(() => {
         return applyRecommendationAdjustments(
             baseTodayPlan,
-            mergePreferences(adaptiveTodayPreferences, userSelectedTodayPreferences, draftTodayPreferences),
+            mergePreferences(adaptiveTodayPreferences, draftTodayPreferences),
             todayKey
         );
-    }, [baseTodayPlan, adaptiveTodayPreferences, userSelectedTodayPreferences, draftTodayPreferences, applyRecommendationAdjustments, todayKey]);
+    }, [baseTodayPlan, adaptiveTodayPreferences, draftTodayPreferences, applyRecommendationAdjustments, todayKey]);
 
     const resolveAppliedPreferences = useCallback(
         (dateKey: string) => {
@@ -2112,10 +2153,12 @@ export default function DietPage() {
     );
     const selectedDateLabel = useMemo(() => formatDateLabel(selectedDate), [selectedDate]);
 
-    const selectedLog = useMemo(
-        () => logs[selectedDate] ?? buildDefaultLog(selectedDate, selectedPlan),
-        [logs, selectedDate, selectedPlan]
-    );
+    const resolveSelectedLog = useCallback((saved: DayLog | undefined) => {
+        const planned = buildDefaultLog(selectedDate, selectedPlan);
+        // Only today's plan can still change; earlier days stay as they were recorded.
+        return !saved ? planned : selectedDate === todayKey ? withPlannedUntouchedMeals(saved, planned) : saved;
+    }, [selectedDate, selectedPlan, todayKey]);
+    const selectedLog = useMemo(() => resolveSelectedLog(logs[selectedDate]), [resolveSelectedLog, logs, selectedDate]);
     const manualFoodCandidates = useMemo(() => {
         const names = new Set<string>();
         const addCandidate = (rawName: string) => {
@@ -2354,73 +2397,168 @@ export default function DietPage() {
         }
     }, [isCurrentLogAccount]);
 
-    const persistLogDates = useCallback((account: LogAccount, dateKeys: string[], medicationChange?: MedicationLogChange): Promise<LogSaveResult> => {
-        return saveQueueRef.current.enqueue(async (): Promise<LogSaveResult> => {
+    /** The day as the person left it, with the medicine checks that do not show yet. */
+    const getLogToSave = useCallback((dateKey: string) => [...medicationChecksRef.current.values()]
+        .filter((check) => check.dateKey === dateKey)
+        .reduce<DayLog | undefined>((log, { medicationId, taken, defaultLog }) => withMedicationTaken(log ?? defaultLog, medicationId, taken), logsRef.current[dateKey]), []);
+
+    /** The account holds these checks by now: show them, and stop saying that they failed. */
+    const showConfirmedChecks = useCallback(() => {
+        const next = { ...logsRef.current };
+        const checks = medicationChecksRef.current;
+        const confirmed = [...checks].filter(([, { dateKey, medicationId, taken }]) => {
+            const saved = sentLogsRef.current[dateKey] ? null : parseSignature(syncedLogSignaturesRef.current[dateKey]);
+            return saved && isMedicationTaken(saved, medicationId) === taken;
+        });
+        if (confirmed.length === 0) return;
+        for (const [key, { dateKey, medicationId, taken, defaultLog }] of confirmed) {
+            checks.delete(key);
+            if (!pendingMedicationRef.current.has(key)) shownByItselfRef.current.set(key, Date.now());
+            next[dateKey] = withMedicationTaken(next[dateKey] ?? defaultLog, medicationId, taken);
+        }
+        logsRef.current = next;
+        setLogs(next);
+        const openDates = new Set([...checks.values()].map((check) => check.dateKey));
+        setMedicationFeedback((previous) => Object.fromEntries(Object.entries(previous)
+            .filter(([dateKey]) => openDates.has(dateKey) || !confirmed.some(([, check]) => check.dateKey === dateKey))));
+    }, []);
+
+    /**
+     * Each save writes a whole day, so a screen left open must first take over what another tab or device saved.
+     * Runs inside the save queue. Returns when each day was last changed, or null when the server could not be asked
+     * and nothing may be overwritten.
+     */
+    const adoptNewerLogs = useCallback(async (account: LogAccount, fromDateKey: string): Promise<Record<string, string | null> | null> => {
+        if (!supabase || dailyLogsStorageModeRef.current !== 'table') return {};
+        const { data, error: readError } = await supabase
+            .from(DIET_DAILY_LOGS_TABLE)
+            .select('date_key, log_payload, updated_at')
+            .eq('user_id', account.userId)
+            .gte('date_key', fromDateKey);
+        if (readError || !isCurrentLogAccount(account)) return isDietLogTableMissingError(readError) ? {} : null;
+        const serverLogs: Record<string, DayLog> = parseServerDietLogs(data);
+        const savedAt: Record<string, string | null> = Object.fromEntries(data.map((row) => [row.date_key, row.updated_at]));
+        const unsent = readPendingLogs(localStorage, account.userId);
+        const next = { ...logsRef.current };
+        const changedDates: string[] = [];
+        // What was sent without an answer has arrived by now, or it never will.
+        const sentLogs = sentLogsRef.current;
+        sentLogsRef.current = Object.fromEntries(Object.entries(sentLogs).filter(([dateKey]) => dateKey < fromDateKey));
+        for (const [dateKey, newer] of Object.entries(serverLogs)) {
+            const signature = JSON.stringify(newer);
+            const synced = syncedLogSignaturesRef.current[dateKey];
+            if (synced === signature) continue;
+            const here = getLogToSave(dateKey);
+            const joined = here && (sentLogs[dateKey] || JSON.stringify(here) !== synced)
+                ? joinPendingLog({
+                    log: here, before: parseSignature(synced) ?? undefined, sent: parseSignature(sentLogs[dateKey]) ?? undefined,
+                    editedAt: unsent[dateKey]?.editedAt ?? new Date().toISOString(),
+                }, newer, savedAt[dateKey])
+                : newer;
+            // A check that still has to be sent keeps showing what the account holds.
+            next[dateKey] = [...medicationChecksRef.current.values()].filter((check) => check.dateKey === dateKey)
+                .reduce((log, { medicationId }) => withMedicationTaken(log, medicationId, isMedicationTaken(newer, medicationId)), joined);
+            syncedLogSignaturesRef.current[dateKey] = signature;
+            changedDates.push(dateKey);
+        }
+        if (changedDates.length > 0) {
+            logsRef.current = next;
+            setLogs(next);
+            // '복용 기록을 저장했어요.' was about the day as it was before.
+            setMedicationFeedback((previous) => Object.fromEntries(Object.entries(previous)
+                .filter(([dateKey, { notice }]) => !notice || !changedDates.includes(dateKey))));
+        }
+        showConfirmedChecks();
+        return savedAt;
+    }, [getLogToSave, isCurrentLogAccount, showConfirmedChecks]);
+
+    const getUnsavedDates = useCallback(() => {
+        const checkedDates = [...medicationChecksRef.current.values()].map((check) => check.dateKey);
+        return [...new Set([...Object.keys(logsRef.current), ...checkedDates])].filter((dateKey) => isEditableMedicationDate(dateKey, koreaDateKey())
+            && (sentLogsRef.current[dateKey] || syncedLogSignaturesRef.current[dateKey] !== JSON.stringify(getLogToSave(dateKey))));
+    }, [getLogToSave]);
+
+    const clearSaveError = useCallback(() => {
+        if (getUnsavedDates().length === 0) setError((current) => isSaveError(current) ? '' : current);
+    }, [getUnsavedDates]);
+
+    const persistLogDates = useCallback((account: LogAccount, dateKeys: string[]): Promise<LogSaveResult> => {
+        return logSaveQueue.enqueue(async (): Promise<LogSaveResult> => {
             if (!isCurrentLogAccount(account) || !accountRef.current.ready || !supabase) return { status: 'stale' };
+            // The account already has everything: true even without a connection right now.
+            if (!getUnsavedDates().some((dateKey) => dateKeys.includes(dateKey))) {
+                showConfirmedChecks();
+                clearSaveError();
+                return { status: 'saved', storage: dailyLogsStorageModeRef.current === 'local' ? 'local' : 'table' };
+            }
             try {
                 const { data, error: sessionError } = await supabase.auth.getSession();
                 if (!isCurrentLogAccount(account)) return { status: 'stale' };
                 if (sessionError || data.session?.user.id !== account.userId) {
-                    return { status: 'failed', message: '로그인을 확인한 뒤 다시 저장해 주세요.' };
+                    return {
+                        status: 'failed',
+                        message: isSignedOut(sessionError) ? LOGIN_CHECK_MESSAGE : `${LOG_SAVE_FAILED_MESSAGE} 연결을 확인한 뒤 다시 시도해 주세요.`,
+                    };
                 }
-                const currentTodayKey = formatDateKey(new Date());
-                if (medicationChange && !isEditableMedicationDate(medicationChange.dateKey, currentTodayKey)) {
-                    return { status: 'failed', message: '오늘까지의 복용 기록만 남길 수 있어요.' };
+                // Also while the app is being closed: what is not sent in time stays on this device and is joined later.
+                const savedAt = await adoptNewerLogs(account, [...dateKeys].sort()[0]);
+                if (!savedAt) {
+                    return isCurrentLogAccount(account)
+                        ? { status: 'failed', message: `${LOG_SAVE_FAILED_MESSAGE} 다시 시도해 주세요.` } : { status: 'stale' };
                 }
+                if (!isCurrentLogAccount(account)) return { status: 'stale' };
                 // Read when the queued write starts, not when an old debounce was scheduled.
-                const candidateLogs = { ...logsRef.current };
-                if (medicationChange) {
-                    const { dateKey, medicationId, taken, defaultLog } = medicationChange;
-                    candidateLogs[dateKey] = withMedicationTaken(candidateLogs[dateKey] ?? defaultLog, medicationId, taken);
-                }
-                const entries = [...new Set(dateKeys)]
-                    .filter((dateKey) => isEditableMedicationDate(dateKey, currentTodayKey) && candidateLogs[dateKey])
-                    .map((dateKey) => [dateKey, candidateLogs[dateKey]] as const);
+                const readEntries = () => [...new Set(dateKeys)].flatMap((dateKey) => {
+                    const log = isEditableMedicationDate(dateKey, koreaDateKey()) ? getLogToSave(dateKey) : undefined;
+                    return log ? [[dateKey, log] as const] : [];
+                });
+                let entries = readEntries();
                 if (entries.length === 0) return { status: 'failed', message: '저장할 기록을 확인해 주세요.' };
                 const dirtyEntries = entries.filter(([dateKey, log]) => syncedLogSignaturesRef.current[dateKey] !== JSON.stringify(log));
                 let storage: 'table' | 'local' = dailyLogsStorageModeRef.current === 'local' ? 'local' : 'table';
                 if (storage === 'table' && dirtyEntries.length > 0) {
+                    dirtyEntries.forEach(([dateKey, log]) => {
+                        sentLogsRef.current[dateKey] = JSON.stringify(parseDayLogFromUnknown(log, dateKey));
+                    });
+                    const unsent = readPendingLogs(localStorage, account.userId);
                     const { error: saveError } = await supabase.from(DIET_DAILY_LOGS_TABLE).upsert(
                         dirtyEntries.map(([dateKey, log]) => ({
-                            user_id: account.userId, date_key: dateKey, log_payload: log, updated_at: new Date().toISOString(),
+                            user_id: account.userId, date_key: dateKey, log_payload: log,
+                            updated_at: lastChangedAt(unsent[dateKey]?.editedAt ?? new Date().toISOString(), savedAt[dateKey]),
                         })),
                         { onConflict: 'user_id,date_key' }
                     );
                     if (!isCurrentLogAccount(account)) return { status: 'stale' };
                     if (saveError) {
                         if (!isDietLogTableMissingError(saveError)) {
-                            return { status: 'failed', message: '기록을 저장하지 못했어요. 다시 시도해 주세요.' };
+                            return { status: 'failed', message: `${LOG_SAVE_FAILED_MESSAGE} 다시 시도해 주세요.` };
                         }
                         storage = 'local';
                     }
                 }
                 if (!isCurrentLogAccount(account)) return { status: 'stale' };
-                // Preserve meal edits made while the request was running. Only the confirmed
-                // medication value is merged; pending checkboxes never masquerade as saved.
-                const confirmedLogs = { ...logsRef.current };
-                if (medicationChange) {
-                    const { dateKey, medicationId, taken, defaultLog } = medicationChange;
-                    confirmedLogs[dateKey] = withMedicationTaken(confirmedLogs[dateKey] ?? defaultLog, medicationId, taken);
-                }
-                if (storage === 'local' && !syncDailyLogsToLocalFallback(account, confirmedLogs)) {
+                // On this device the meal edits made while the request was running are saved as well.
+                if (storage === 'local') entries = readEntries();
+                if (storage === 'local' && !syncDailyLogsToLocalFallback(account, { ...logsRef.current, ...Object.fromEntries(entries) })) {
                     return { status: 'failed', message: '이 기기에 기록을 저장하지 못했어요. 저장공간을 확인한 뒤 다시 시도해 주세요.' };
                 }
                 dailyLogsStorageModeRef.current = storage;
-                if (medicationChange) {
-                    logsRef.current = confirmedLogs;
-                    setLogs(confirmedLogs);
-                }
                 for (const [dateKey, log] of entries) {
-                    syncedLogSignaturesRef.current[dateKey] = JSON.stringify(storage === 'local' ? confirmedLogs[dateKey] : log);
+                    syncedLogSignaturesRef.current[dateKey] = JSON.stringify(log);
+                    delete sentLogsRef.current[dateKey];
                 }
+                // Meal edits made while the request was running stay; the confirmed checks are added to them.
+                showConfirmedChecks();
+                clearPendingLogs(localStorage, account.userId, Object.fromEntries(entries));
+                clearSaveError();
                 return { status: 'saved', storage };
             } catch {
                 return isCurrentLogAccount(account)
-                    ? { status: 'failed', message: '기록을 저장하지 못했어요. 연결을 확인한 뒤 다시 시도해 주세요.' }
+                    ? { status: 'failed', message: `${LOG_SAVE_FAILED_MESSAGE} 연결을 확인한 뒤 다시 시도해 주세요.` }
                     : { status: 'stale' };
             }
         });
-    }, [isCurrentLogAccount, syncDailyLogsToLocalFallback]);
+    }, [adoptNewerLogs, clearSaveError, getLogToSave, getUnsavedDates, isCurrentLogAccount, showConfirmedChecks, syncDailyLogsToLocalFallback]);
 
     const loadInitial = useCallback(async () => {
         const revision = accountRef.current.revision + 1;
@@ -2431,6 +2569,7 @@ export default function DietPage() {
         setStoreReady(false);
         setError('');
         setMessage('');
+        medicationChecksRef.current.clear();
         pendingMedicationRef.current.clear();
         setPendingMedicationKeys([]);
         setMedicationFeedback({});
@@ -2440,10 +2579,19 @@ export default function DietPage() {
             setLoading(false);
             return;
         }
-        // Finish any already-started save before reading the account's server rows.
-        await saveQueueRef.current.enqueue(async () => undefined);
+        // Finish any already-started save, such as a health card tapped just before coming here,
+        // before reading the account and its rows. Unsent records are restored below, so one that
+        // gets no answer must not keep this screen waiting.
+        let areLogsSent = false;
+        await Promise.all([
+            accountSaveQueue.enqueue(async () => undefined),
+            Promise.race([
+                logSaveQueue.enqueue(async () => { areLogsSent = true; }),
+                new Promise((resolve) => { window.setTimeout(resolve, 3000); }),
+            ]),
+        ]);
         if (!isActiveLoad()) return;
-        const { user, error: userError } = await getAuthSessionUser();
+        const { user, error: userError, metadataSource } = await getAuthSessionUser();
         if (!isActiveLoad()) return;
         if (userError || !user) {
             accountRef.current.userId = null;
@@ -2451,6 +2599,7 @@ export default function DietPage() {
             setLogs({});
             setUserId(null);
             setLoading(false);
+            if (!isSignedOut(userError)) setError('인터넷 연결을 확인한 뒤 다시 불러와 주세요.');
             return;
         }
 
@@ -2462,7 +2611,6 @@ export default function DietPage() {
             setError('로그인을 확인한 뒤 다시 불러와 주세요.');
             return;
         }
-        const accessToken = sessionData.session.access_token;
         accountRef.current.userId = uid;
         const createdAt = user.created_at;
         const createdAtDateKey =
@@ -2476,7 +2624,8 @@ export default function DietPage() {
         const resolvedTreatmentMeta = metadata.treatmentMeta ?? localTreatmentMeta;
         setTreatmentMeta(resolvedTreatmentMeta);
 
-        const [{ data: profileData }, { data: stageData }] = await Promise.all([
+        await settleActiveStage(supabase, uid);
+        const [{ data: profileData, error: profileError }, { data: stageData, error: stageError }] = await Promise.all([
             supabase
                 .from('profiles')
                 .select('user_id, nickname, birth_year, sex, height_cm, weight_kg, ethnicity')
@@ -2492,14 +2641,20 @@ export default function DietPage() {
                 .order('created_at', { ascending: true }),
         ]);
         if (!isActiveLoad()) return;
+        // Without the treatment stage the plan would silently become a general one.
+        if (profileError || stageError) throw profileError ?? stageError;
         setProfile((profileData as ProfileRow | null) ?? null);
         setStages((stageData as TreatmentStageRow[] | null) ?? []);
 
         let tableMode: DailyLogsStorageMode = 'table';
         let serverLogs: Record<string, DayLog> = {};
+        // Read before asking for the rows: a save from the last visit may be confirmed in between,
+        // or still arrive after them.
+        const keptLogs = readPendingLogs(localStorage, uid);
+        const canStillArrive = !areLogsSent;
         const { data: serverLogRows, error: serverLogsError } = await supabase
             .from(DIET_DAILY_LOGS_TABLE)
-            .select('date_key, log_payload')
+            .select('date_key, log_payload, updated_at')
             .eq('user_id', uid)
             .order('date_key', { ascending: true });
         if (!isActiveLoad()) return;
@@ -2517,9 +2672,24 @@ export default function DietPage() {
         }
 
         const store = parseStore(localStorage.getItem(getStoreKey(uid)));
+        const unsentLogs: Record<string, DayLog> = {};
+        const sentLogs: Record<string, string> = {};
+        const outdatedDates: string[] = [];
+        for (const [dateKey, pending] of Object.entries(keptLogs)) {
+            const log = joinWithServer(dateKey, pending, serverLogRows?.find((row) => row.date_key === dateKey));
+            if (!log || (!canStillArrive && JSON.stringify(log) === JSON.stringify(serverLogs[dateKey]))) {
+                outdatedDates.push(dateKey);
+                continue;
+            }
+            unsentLogs[dateKey] = log;
+            // Sent or not, the app may have been closed before the answer came.
+            sentLogs[dateKey] = JSON.stringify(parseDayLogFromUnknown(pending.sent, dateKey) ?? log);
+        }
+        keepPendingLogs(localStorage, uid, {}, outdatedDates, new Date().toISOString());
         const localBaseLogs = {
             ...metadata.dailyLogs,
             ...store.logs,
+            ...unsentLogs,
         };
         const localOnlyLogEntries = Object.entries(localBaseLogs).filter(([dateKey]) => !serverLogs[dateKey]);
         if (tableMode === 'table' && localOnlyLogEntries.length > 0) {
@@ -2529,12 +2699,14 @@ export default function DietPage() {
                     user_id: uid,
                     date_key: dateKey,
                     log_payload: log,
-                    updated_at: nowIso,
+                    updated_at: keptLogs[dateKey]?.editedAt ?? nowIso,
                 })),
                 {
                     onConflict: 'user_id,date_key',
                 }
             );
+            // Uploaded, so a later change on another device must win from now on.
+            if (!backfillError) keepPendingLogs(localStorage, uid, {}, localOnlyLogEntries.map(([dateKey]) => dateKey), nowIso);
             if (!isActiveLoad()) return;
             if (backfillError) {
                 if (isDietLogTableMissingError(backfillError)) {
@@ -2542,16 +2714,22 @@ export default function DietPage() {
                     dailyLogsStorageModeRef.current = 'local';
                 } else {
                     console.error('기존 로컬 기록 서버 백필 실패', backfillError);
+                    // The account can hold them all the same, when only the answer got lost.
+                    localOnlyLogEntries.forEach(([dateKey, log]) => { sentLogs[dateKey] = JSON.stringify(parseDayLogFromUnknown(log, dateKey)); });
                 }
             } else {
                 localOnlyLogEntries.forEach(([dateKey, log]) => {
                     serverLogs[dateKey] = log;
+                    // What can still arrive from before the app was closed is this same record.
+                    if (sentLogs[dateKey] === JSON.stringify(log)) delete sentLogs[dateKey];
                 });
             }
         }
+        // An unsent record already holds what its server row has; the automatic save below sends it.
         const mergedLogs = {
             ...localBaseLogs,
             ...serverLogs,
+            ...unsentLogs,
         };
         const resolvedDailyPreferences =
             Object.keys(store.dailyPreferences).length > 0
@@ -2576,13 +2754,13 @@ export default function DietPage() {
         if (!cabinetSaved && metadata.medicationSchedules.length === 0 && store.medicationSchedules.length > 0) {
             syncPatch.medicationSchedules = store.medicationSchedules;
         }
-        if (Object.keys(syncPatch).length > 0 || hasVolatileDietMetadata(user.user_metadata)) {
-            const updatedMetadata = buildTrimmedDietMetadata(user.user_metadata, syncPatch);
-            const { error: metadataSyncError } = await updateUserMetadataForSession(accessToken, updatedMetadata);
+        if (metadataSource === 'server' && (Object.keys(syncPatch).length > 0 || hasVolatileDietMetadata(user.user_metadata))) {
+            // Undefined fields are left out of the saved metadata, which keeps the sign-in token small.
+            const synced = await patchAccountMetadata(uid, () => ({
+                ...syncPatch, recentDietSignals: undefined, dailyPreferences: undefined, dailyLogs: undefined,
+            }));
             if (!isActiveLoad()) return;
-            if (metadataSyncError) {
-                console.error('식단 초기 메타데이터 동기화 실패', metadataSyncError);
-            }
+            if (!synced) console.error('식단 초기 메타데이터 동기화 실패');
         }
 
         if (!localTreatmentMeta && resolvedTreatmentMeta) {
@@ -2605,6 +2783,19 @@ export default function DietPage() {
         syncedLogSignaturesRef.current = Object.fromEntries(
             Object.entries(tableMode === 'local' ? mergedLogs : serverLogs).map(([dateKey, log]) => [dateKey, JSON.stringify(log)])
         );
+        // A check from the last visit that the account does not have yet is not shown as done either.
+        if (tableMode === 'table') for (const [dateKey, log] of Object.entries(unsentLogs)) {
+            const saved = serverLogs[dateKey];
+            for (const medicationId of new Set([log, saved].flatMap((day) => day?.medicationTakenIds ?? []))) {
+                const taken = isMedicationTaken(log, medicationId);
+                if (taken === isMedicationTaken(saved, medicationId)) continue;
+                medicationChecksRef.current.set(`${dateKey}|${medicationId}`, { dateKey, medicationId, taken, defaultLog: log });
+                mergedLogs[dateKey] = withMedicationTaken(mergedLogs[dateKey], medicationId, !taken);
+            }
+        }
+        setMedicationFeedback(Object.fromEntries([...medicationChecksRef.current.values()].map(({ dateKey }) => [dateKey, { error: CHECK_UNSENT_MESSAGE }])));
+        sentLogsRef.current = sentLogs;
+        unsentDatesRef.current = new Set();
         logsRef.current = mergedLogs;
         setLogs(mergedLogs);
         setUserId(uid);
@@ -2614,7 +2805,7 @@ export default function DietPage() {
         setAdditionalConditions(resolvedAdditionalConditions);
         setDailyPreferences(resolvedDailyPreferences);
         setCarryPreferences([]);
-        setDraftTodayPreferences([]);
+        setDraftTodayPreferences(resolvedDailyPreferences[todayKey] ?? []);
         setProposalRequested(false);
 
         accountRef.current.ready = true;
@@ -2639,6 +2830,8 @@ export default function DietPage() {
             accountRef.current = { userId: nextUserId, revision: accountRef.current.revision + 1, ready: false, mounted: true };
             logsRef.current = {};
             syncedLogSignaturesRef.current = {};
+            sentLogsRef.current = {};
+            medicationChecksRef.current.clear();
             pendingMedicationRef.current.clear();
             dailyLogsStorageModeRef.current = 'unknown';
             setStoreReady(false);
@@ -2655,6 +2848,9 @@ export default function DietPage() {
             timer = window.setTimeout(() => { void loadInitial(); }, 0);
         }).data.subscription;
         return () => {
+            // The automatic save timer stops here, so send the rest from the device copy.
+            const { userId: leavingUserId, ready } = accountRef.current;
+            if (ready && leavingUserId) void sendUnsentLogs(leavingUserId);
             accountRef.current.mounted = false;
             accountRef.current.ready = false;
             accountRef.current.revision += 1;
@@ -2689,32 +2885,84 @@ export default function DietPage() {
         }
     }, [storeReady, userId, logs, dailyPreferences, carryPreferences, isCurrentLogAccount]);
 
+    /**
+     * An open medicine list tells by itself that its checks are not saved yet. Above the save button the same
+     * message would push that list down, and pressing the same spot again would tick another medicine.
+     * It says nothing about the foods of that day.
+     */
+    const isToldByMedicationList = useCallback((dateKeys: string[]) => {
+        const { open, dataset } = medicationListRef.current ?? {};
+        const checkedDates = [...medicationChecksRef.current.values()].map((check) => check.dateKey);
+        return open && dateKeys.every((dateKey) => dateKey === dataset?.date && checkedDates.includes(dateKey)
+            && syncedLogSignaturesRef.current[dateKey] === JSON.stringify(logsRef.current[dateKey]));
+    }, []);
+
+    const saveUnsavedLogs = useCallback(async () => {
+        const { userId: accountUserId, revision, ready } = accountRef.current;
+        if (!accountUserId || !ready) return;
+        const account = { userId: accountUserId, revision };
+        const result = await persistLogDates(account, getUnsavedDates());
+        if (!isCurrentLogAccount(account)) return;
+        if (result.status === 'failed' && !isToldByMedicationList(getUnsavedDates())) setError(result.message);
+    }, [getUnsavedDates, persistLogDates, isCurrentLogAccount, isToldByMedicationList]);
+
+    /** Keep what the account has not confirmed on this device: leaving, closing the app or a failed save must not lose it. */
+    const keepUnsentLogs = useCallback((accountUserId: string) => {
+        const dateKeys = getUnsavedDates();
+        const settledDates = [...unsentDatesRef.current].filter((dateKey) => !dateKeys.includes(dateKey));
+        keepPendingLogs(localStorage, accountUserId, Object.fromEntries(dateKeys.map((dateKey) => [dateKey, {
+            log: getLogToSave(dateKey),
+            before: parseSignature(syncedLogSignaturesRef.current[dateKey]) ?? undefined,
+            sent: parseSignature(sentLogsRef.current[dateKey]) ?? undefined,
+        }])), settledDates, new Date().toISOString());
+        unsentDatesRef.current = new Set(dateKeys);
+    }, [getLogToSave, getUnsavedDates]);
+
     useEffect(() => {
         if (!storeReady || !userId || !accountRef.current.ready || accountRef.current.userId !== userId) {
             return;
         }
-        const dirtyDateKeys = Object.keys(logs).filter((dateKey) =>
-            isEditableMedicationDate(dateKey, formatDateKey(new Date()))
-            && syncedLogSignaturesRef.current[dateKey] !== JSON.stringify(logs[dateKey])
-        );
-        if (dirtyDateKeys.length === 0) return;
-        const account = { userId, revision: accountRef.current.revision };
-        const timer = window.setTimeout(() => {
-            void (async () => {
-                const result = await persistLogDates(account, dirtyDateKeys);
-                if (isCurrentLogAccount(account) && result.status === 'failed') setError(result.message);
-            })();
-        }, 900);
+        const hadUnsent = unsentDatesRef.current.size > 0;
+        keepUnsentLogs(userId);
+        // Also after a change was taken back: the message about the failed save has to go.
+        if (!hadUnsent && unsentDatesRef.current.size === 0) return;
+        const timer = window.setTimeout(() => { void saveUnsavedLogs(); }, 900);
         return () => window.clearTimeout(timer);
-    }, [storeReady, userId, logs, persistLogDates, isCurrentLogAccount]);
+    }, [storeReady, userId, logs, keepUnsentLogs, saveUnsavedLogs]);
+
+    useEffect(() => {
+        // Leaving the app, coming back and reconnecting are all good moments to send the rest.
+        const saveNow = () => { void saveUnsavedLogs(); };
+        const readThenSave = () => {
+            const { userId: accountUserId, revision, ready } = accountRef.current;
+            if (!accountUserId || !ready) return;
+            const from = [offsetDateKey(koreaDateKey(), -6), selectedDate].sort()[0];
+            void logSaveQueue.enqueue(() => adoptNewerLogs({ userId: accountUserId, revision }, from)).then(saveUnsavedLogs, saveUnsavedLogs);
+        };
+        const onVisibilityChange = () => (document.visibilityState === 'visible' ? readThenSave : saveNow)();
+        document.addEventListener('visibilitychange', onVisibilityChange);
+        window.addEventListener('pagehide', saveNow);
+        window.addEventListener('online', readThenSave);
+        return () => {
+            document.removeEventListener('visibilitychange', onVisibilityChange);
+            window.removeEventListener('pagehide', saveNow);
+            window.removeEventListener('online', readThenSave);
+        };
+    }, [saveUnsavedLogs, adoptNewerLogs, selectedDate]);
+
+    /** Going on with something else does not mean that the failed record has been sent. */
+    const clearOtherError = () => setError((current) => isSaveError(current) ? current : '');
+
+    // Today stays out of the address: a page kept overnight must open the new day, not yesterday.
+    const recordHref = (dateKey: string, slot: MealSlot) => {
+        const params = new URLSearchParams({ view: 'record', meal: slot });
+        if (dateKey !== todayKey) params.set('date', dateKey);
+        return `/diet?${params.toString()}`;
+    };
 
     const changeRecordSelection = (dateKey: string, slot: MealSlot) => {
-        const params = new URLSearchParams(searchParams.toString());
-        params.set('view', 'record');
-        params.set('date', dateKey);
-        params.set('meal', slot);
-        router.replace(`/diet?${params.toString()}`, { scroll: false });
-        setError('');
+        router.replace(recordHref(dateKey, slot), { scroll: false });
+        clearOtherError();
         setOpenSubstituteTarget(null);
     };
 
@@ -2729,13 +2977,12 @@ export default function DietPage() {
 
     const updateCurrentLog = useCallback((updater: (current: DayLog) => DayLog) => {
         if (!accountRef.current.ready || accountRef.current.userId !== userId
-            || !isEditableMedicationDate(selectedDate, formatDateKey(new Date()))) return;
+            || !isEditableMedicationDate(selectedDate, koreaDateKey())) return;
         const previous = logsRef.current;
-        const current = previous[selectedDate] ?? buildDefaultLog(selectedDate, selectedPlan);
-        const next = { ...previous, [selectedDate]: updater(current) };
+        const next = { ...previous, [selectedDate]: updater(resolveSelectedLog(previous[selectedDate])) };
         logsRef.current = next;
         setLogs(next);
-    }, [selectedDate, selectedPlan, userId]);
+    }, [selectedDate, resolveSelectedLog, userId]);
 
     const toggleDraftTodayPreference = (pref: PreferenceType) => {
         setProposalRequested(false);
@@ -2748,7 +2995,7 @@ export default function DietPage() {
     };
 
     const setTodayDietMode = (checked: boolean) => {
-        setError('');
+        clearOtherError();
         setProposalRequested(false);
         setDailyPreferences((prev) => {
             const current = prev[todayKey] ?? [];
@@ -2763,11 +3010,11 @@ export default function DietPage() {
         setDraftTodayPreferences((prev) =>
             checked ? mergePreferences(prev, ['weight_loss']) : prev.filter((item) => item !== 'weight_loss')
         );
-        setMessage(checked ? '다이어트 체크를 적용해 체중감량형 식단으로 조정했어요.' : '다이어트 체크를 해제해 기본 식단으로 복원했어요.');
+        setMessage(checked ? '체중 조절 안내를 함께 보여드려요. 메뉴와 양은 줄이지 않았어요.' : '체중 조절 안내를 껐어요.');
     };
 
     const applyRecentRecordRecommendation = () => {
-        setError('');
+        clearOtherError();
         setMessage('');
         setProposalRequested(false);
         setDraftTodayPreferences(mergePreferences(userSelectedTodayPreferences, recentRecordRecommendations));
@@ -2775,7 +3022,7 @@ export default function DietPage() {
     };
 
     const requestTodayProposal = () => {
-        setError('');
+        clearOtherError();
         setMessage('');
         setProposalRequested(true);
 
@@ -2788,10 +3035,12 @@ export default function DietPage() {
     };
 
     const confirmTodayPlanChange = () => {
-        setError('');
+        clearOtherError();
         setMessage('');
 
         const confirmedPreferences = draftTodayPreferences;
+        const menuOf = (plan: DayPlan) => JSON.stringify(SLOT_ORDER.map((slot) => [plan[slot].riceType, plan[slot].main, plan[slot].soup, plan[slot].sides]));
+        const menuChanged = menuOf(proposedTodayOptimization.plan) !== menuOf(todayPlan);
         setDailyPreferences((prev) => ({
             ...prev,
             [todayKey]: confirmedPreferences,
@@ -2799,7 +3048,9 @@ export default function DietPage() {
         setCarryPreferences([]);
         setProposalRequested(false);
         setShowTodayPreferencePanel(false);
-        setMessage('오늘 식단을 바꿨어요. 내일은 기본 설정으로 돌아가요.');
+        setMessage(missingDishNote(proposedTodayOptimization.plan, confirmedPreferences) ?? (menuChanged
+            ? '오늘 식단을 바꿨어요. 내일은 기본 설정으로 돌아가요.'
+            : '메뉴는 그대로예요. 먹는 방법은 ‘이 식단을 추천한 이유’에서 볼 수 있어요.'));
     };
 
     const toggleMealItem = (slot: MealSlot, itemId: string) => {
@@ -2894,7 +3145,7 @@ export default function DietPage() {
         originalName: string,
         substituteName: string
     ) => {
-        const normalizedSubstitute = normalizeManualMealName(substituteName);
+        const normalizedSubstitute = cleanMealName(substituteName);
         if (!normalizedSubstitute) {
             return;
         }
@@ -2927,11 +3178,7 @@ export default function DietPage() {
         matchedFoodName?: string
     ) => {
         // Only an explicit suggestion tap may change the food the user typed.
-        const input = (matchedFoodName ?? newItemBySlot[slot]).trim();
-        if (!input) {
-            return;
-        }
-        const normalizedName = normalizeManualMealName(input);
+        const normalizedName = cleanMealName(matchedFoodName ?? newItemBySlot[slot]);
         if (!normalizedName) {
             return;
         }
@@ -2971,10 +3218,7 @@ export default function DietPage() {
 
         setMessage(`"${normalizedName}"을 추가했어요.`);
 
-        setNewItemBySlot((prev) => ({
-            ...prev,
-            [slot]: '',
-        }));
+        setTypedFoods((prev) => ({ ...prev, [`${selectedDate}|${slot}`]: '' }));
     }, [newItemBySlot, selectedDate, updateCurrentLog]);
 
     const changeMedicationTakenForDate = async (dateKey: string, medicationId: string, taken: boolean) => {
@@ -2984,7 +3228,7 @@ export default function DietPage() {
             fail('로그인을 확인한 뒤 다시 시도해 주세요.');
             return;
         }
-        if (!isEditableMedicationDate(dateKey, formatDateKey(new Date()))) {
+        if (!isEditableMedicationDate(dateKey, koreaDateKey())) {
             fail('오늘까지의 복용 기록만 남길 수 있어요.');
             return;
         }
@@ -2994,24 +3238,31 @@ export default function DietPage() {
         }
         const key = `${dateKey}|${medicationId}`;
         if ([...pendingMedicationRef.current].some((pendingKey) => pendingKey.startsWith(`${dateKey}|`))) return;
+        // Aimed at the list as it was: the box has just been ticked by itself, or another one has moved under the finger.
+        if (Date.now() - Math.max(shownByItselfRef.current.get(key) ?? 0, medicationListMovedAtRef.current) < 1000) return;
         const account = { userId, revision: currentAccount.revision };
+        medicationChecksRef.current.set(key, { dateKey, medicationId, taken, defaultLog: buildDefaultLog(dateKey, getPlanForDate(dateKey)) });
         pendingMedicationRef.current.add(key);
         setPendingMedicationKeys([...pendingMedicationRef.current]);
         setMedicationFeedback((previous) => ({ ...previous, [dateKey]: {} }));
-        const result = await persistLogDates(account, [dateKey], {
-            dateKey, medicationId, taken, defaultLog: buildDefaultLog(dateKey, getPlanForDate(dateKey)),
-        });
+        keepUnsentLogs(userId);
+        const result = await persistLogDates(account, [dateKey]);
+        // After leaving, the copy kept on this device is sent instead.
         if (!isCurrentLogAccount(account)) return;
         pendingMedicationRef.current.delete(key);
         setPendingMedicationKeys([...pendingMedicationRef.current]);
-        if (result.status === 'saved') {
+        keepUnsentLogs(userId);
+        // The checks may have arrived even though saving the rest of the day failed.
+        if (![...medicationChecksRef.current.values()].some((check) => check.dateKey === dateKey)) {
             setMedicationFeedback((previous) => ({
                 ...previous,
-                [dateKey]: { notice: result.storage === 'local' ? '이 기기에 복용 기록을 저장했어요.' : '복용 기록을 저장했어요.' },
+                [dateKey]: { notice: dailyLogsStorageModeRef.current === 'local' ? '이 기기에 복용 기록을 저장했어요.' : '복용 기록을 저장했어요.' },
             }));
         } else if (result.status === 'failed') {
-            fail(`${result.message} 체크를 다시 누르면 재시도할 수 있어요.`);
+            fail(result.message.startsWith(LOG_SAVE_FAILED_MESSAGE) ? CHECK_UNSENT_MESSAGE : result.message);
         }
+        // The list with that message may be closed by now, or show another day.
+        if (result.status === 'failed' && !isToldByMedicationList([dateKey])) setError(result.message);
     };
 
     const medicationItemsForDate = (dateKey: string, schedules: MedicationSchedule[]): MedicationChecklistItem[] => {
@@ -3036,23 +3287,26 @@ export default function DietPage() {
         if (saving) return;
         const currentAccount = accountRef.current;
         if (!userId || !currentAccount.ready || currentAccount.userId !== userId) {
-            setError('로그인을 확인한 뒤 다시 저장해 주세요.');
+            setError(LOGIN_CHECK_MESSAGE);
             return;
         }
-        if (!isEditableMedicationDate(selectedDate, formatDateKey(new Date()))) {
+        if (!isEditableMedicationDate(selectedDate, koreaDateKey())) {
             setError('오늘까지의 기록만 저장할 수 있어요.');
             return;
         }
         const account = { userId, revision: currentAccount.revision };
         const dateKey = selectedDate;
-        if (!logsRef.current[dateKey]) {
-            const next = { ...logsRef.current, [dateKey]: buildDefaultLog(dateKey, selectedPlan) };
+        // A food typed here but not added yet belongs to the record being saved, unless its field was closed again.
+        if (foodAddRef.current?.open) addMealItem(activeRecordSlot);
+        const shownLog = resolveSelectedLog(logsRef.current[dateKey]);
+        if (logsRef.current[dateKey] !== shownLog) {
+            const next = { ...logsRef.current, [dateKey]: shownLog };
             logsRef.current = next;
             setLogs(next);
         }
         setSaving(true);
-        setError('');
-        const result = await persistLogDates(account, [dateKey]);
+        clearOtherError();
+        const result = await persistLogDates(account, [dateKey, ...getUnsavedDates()]);
         if (!isCurrentLogAccount(account)) return;
         setSaving(false);
         if (result.status === 'failed') setError(result.message);
@@ -3103,7 +3357,7 @@ export default function DietPage() {
                 <header className="uiPageHeader"><h1>기록을 불러오지 못했어요</h1></header>
                 <section className="uiCard p-6" role="alert">
                     <p className="text-[var(--ui-muted)]">{error}</p>
-                    <button type="button" onClick={() => { void loadInitial(); }} className="uiButton uiButton--primary mt-5">다시 불러오기</button>
+                    <button type="button" onClick={() => retryLoad(() => { void loadInitial(); })} className="uiButton uiButton--primary mt-5">다시 불러오기</button>
                 </section>
             </main>
         );
@@ -3170,10 +3424,11 @@ export default function DietPage() {
                         </>
                     ) : <><span>병원에서 들은 말을 식단에 넣어 보세요</span><ChevronRight size={18} aria-hidden="true" /></>}
                 </Link>
+                {error && <p role="alert" className="mb-5 rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-sm font-semibold text-red-700 dark:border-red-800 dark:bg-red-950/40 dark:text-red-200">{error}</p>}
                 <RecommendedMeals
                     plan={viewedTodayPlan}
                     dateLabel={viewedTodayDateLabel}
-                    recordDate={viewedTodayDateKey <= todayKey ? viewedTodayDateKey : undefined}
+                    recordHrefFor={viewedTodayDateKey <= todayKey ? (slot) => recordHref(viewedTodayDateKey, slot) : undefined}
                     recordedSlots={Object.fromEntries(SLOT_ORDER.map((slot) => [slot, logs[viewedTodayDateKey]?.meals[slot].some((item) => item.eaten || item.notEaten) ?? false]))}
                     medicationsBySlot={{
                         breakfast: medicationItemsForDate(viewedTodayDateKey, medicationSchedulesByTiming.breakfast),
@@ -3196,7 +3451,7 @@ export default function DietPage() {
                     <Pill size={24} aria-hidden="true" />
                     <span>
                         <strong>{lowMedicines[0].item.name}{lowMedicines.length > 1 ? ` 외 ${lowMedicines.length - 1}개` : ''}</strong>
-                        {lowMedicines[0].supply.daysLeft > 0 ? `${lowMedicines[0].supply.daysLeft}일치 남았어요` : '다 떨어졌어요'}
+                        {describeSupply(lowMedicines[0].item, lowMedicines[0].supply)}
                     </span>
                     <ChevronRight size={20} aria-hidden="true" />
                 </Link>
@@ -3334,7 +3589,7 @@ export default function DietPage() {
                             </button>
                         </div>
                         <div className="mt-3 space-y-1 text-sm text-gray-700 dark:text-gray-200">
-                            <p>체크 시 식단을 체중감량형(단백질 유지·탄수화물 조절)으로 바꿔요.</p>
+                            <p>체크하면 체중 조절 안내를 함께 보여드려요. 치료 중이라 메뉴와 양은 줄이지 않아요.</p>
                             <p>
                                 최근 기록 자동 반영:{' '}
                                 {adaptiveTodayPreferences.length > 0
@@ -3378,15 +3633,6 @@ export default function DietPage() {
                         </div>
                     </section>
                 </div>
-            )}
-
-            {error && (
-                <section
-                    role="alert"
-                    className="rounded-xl border border-red-200 bg-red-50 p-4 text-red-700 shadow-sm dark:border-red-800 dark:bg-red-950/40 dark:text-red-200"
-                >
-                    <p className="text-sm font-semibold">{error}</p>
-                </section>
             )}
 
             {message && (
@@ -3646,7 +3892,7 @@ export default function DietPage() {
                                             key={slot}
                                             className="space-y-3"
                                         >
-                                            <details className="foodAddDisclosure">
+                                            <details ref={foodAddRef} className="foodAddDisclosure">
                                                 <summary><Plus size={17} aria-hidden="true" /> 다른 음식 추가</summary>
                                             <div className="flex items-stretch gap-2">
                                                 <input
@@ -3661,12 +3907,10 @@ export default function DietPage() {
                                                     enterKeyHint="done"
                                                     maxLength={60}
                                                     value={newItemBySlot[slot]}
-                                                    onChange={(event) =>
-                                                        setNewItemBySlot((prev) => ({
-                                                            ...prev,
-                                                            [slot]: event.target.value,
-                                                        }))
-                                                    }
+                                                    onChange={(event) => setTypedFoods((prev) => ({
+                                                        ...prev,
+                                                        [`${selectedDate}|${slot}`]: event.target.value,
+                                                    }))}
                                                     onKeyDown={(event) => {
                                                         if (event.key !== 'Enter') {
                                                             return;
@@ -3811,6 +4055,7 @@ export default function DietPage() {
                             </div>
 
                             <div className="recordSaveBar">
+                            {error && <p role="alert" className="mb-2 rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-sm font-semibold text-red-700 dark:border-red-800 dark:bg-red-950/40 dark:text-red-200">{error}</p>}
                             <button
                                 type="submit"
                                 disabled={saving}
@@ -3823,7 +4068,7 @@ export default function DietPage() {
 
                     </section>
 
-                    <details className="uiCard px-5 pb-4">
+                    <details ref={medicationListRef} data-date={selectedDate} className="uiCard px-5 pb-4">
                         <summary className="cursor-pointer py-4 text-sm font-semibold">복용 약 체크</summary>
                         {sortedMedicationSchedules.length === 0 ? (
                             <Link href="/medicine" className="uiButton uiButton--secondary mt-2 w-full">드시는 약 넣기</Link>

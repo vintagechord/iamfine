@@ -143,6 +143,13 @@ export function buildDietRecordContext(logs: MealRecordLogs, referenceDateKey: s
     };
 }
 
+/** A record without any food mark (medicine or memo only) is unfinished, not a day of eating little. */
+export function recordsLowIntake(log?: MealRecordLog) {
+    return !!log
+        && SLOTS.some((slot) => (log.meals[slot] ?? []).some((item) => item.eaten || item.notEaten))
+        && eatenItems(log).length <= 2;
+}
+
 /** Records cannot establish gram amounts or justify compensatory meal changes. */
 export function applyMealRecordGuidance(plan: DayPlan, yesterdayLog?: MealRecordLog) {
     const notes: string[] = [];
@@ -159,4 +166,42 @@ export function applyMealRecordGuidance(plan: DayPlan, yesterdayLog?: MealRecord
         notes.push('전날 기록에 단 음식이나 튀긴 음식이 여러 번 보여요. 오늘도 끼니를 거르지 말고, 먹기 편한 다양한 음식을 살펴보세요.');
     }
     return { plan, notes };
+}
+
+type DayMeals = Record<MealSlot, Array<{ name: string; eaten: boolean; notEaten?: boolean; isManual?: boolean }>>;
+
+function isMarked(items: DayMeals[MealSlot]) {
+    return items.some((item) => item.eaten || item.notEaten || item.isManual);
+}
+
+/** Meals nobody has marked follow the changed plan; a marked meal stays exactly as recorded. */
+export function withPlannedUntouchedMeals<T extends { meals: DayMeals }>(log: T, planned: T): T {
+    const outdated = SLOTS.filter((slot) => {
+        const items = log.meals[slot];
+        const plannedItems = planned.meals[slot];
+        return !isMarked(items)
+            && (items.length !== plannedItems.length || items.some((item, index) => item.name !== plannedItems[index].name));
+    });
+    if (outdated.length === 0) return log;
+    return { ...log, meals: { ...log.meals, ...Object.fromEntries(outdated.map((slot) => [slot, planned.meals[slot]])) } };
+}
+
+/** Another tab or device saved this day after `before`: take its record, but keep what was changed here meanwhile. */
+export function mergeNewerLog<T extends { meals: DayMeals; memo: string; medicationTakenIds?: string[] }>(before: T | undefined, here: T, newer: T): T {
+    const changedHere = SLOTS.filter((slot) => {
+        const old = before?.meals[slot] ?? [];
+        return (isMarked(here.meals[slot]) || isMarked(old)) && JSON.stringify(here.meals[slot]) !== JSON.stringify(old);
+    });
+    const takenBefore = before?.medicationTakenIds ?? [];
+    const takenHere = here.medicationTakenIds ?? [];
+    const taken = [
+        ...(newer.medicationTakenIds ?? []).filter((id) => takenHere.includes(id) || !takenBefore.includes(id)),
+        ...takenHere.filter((id) => !takenBefore.includes(id)),
+    ];
+    return {
+        ...newer,
+        meals: { ...newer.meals, ...Object.fromEntries(changedHere.map((slot) => [slot, here.meals[slot]])) },
+        memo: here.memo === (before?.memo ?? '') ? newer.memo : here.memo,
+        medicationTakenIds: [...new Set(taken)],
+    };
 }
