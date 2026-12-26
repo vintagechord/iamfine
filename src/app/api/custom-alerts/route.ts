@@ -296,18 +296,18 @@ async function collectArticles(keyword: string, signal: AbortSignal) {
         { url: 'https://www.mfds.go.kr/www/rss/brd.do?brdId=ntc0003', parse: (body) => parseRssItems(body, '식품의약품안전처', 'https://www.mfds.go.kr') },
         { url: 'https://www.ncc.re.kr/board.ncc?uri=notice02&pageNum=1', parse: (body) => parseNccBoard(body, '국립암센터 · 환자 교육·행사', false) },
     ];
-    // Fetch dated original publications, including institution notices outside news RSS.
-    for (const page of [1, 2]) {
-        sources.push({
-            url: `https://www.ncc.re.kr/pr_list1.ncc?pageNum=${page}&searchKey=total&searchValue=`,
-            parse: (body) => parseNccBoard(body, '국립암센터', true),
-        });
-    }
     if (keyword !== '암환자') {
         sources.push({
             url: `https://www.ncc.re.kr/pr_list1.ncc?pageNum=1&searchKey=total&searchValue=${encodeURIComponent(keyword)}`,
             parse: (body) => parseNccBoard(body, '국립암센터', true),
             isSearch: true,
+        });
+    }
+    // Fetch dated original publications, including institution notices outside news RSS.
+    for (const page of [1, 2]) {
+        sources.push({
+            url: `https://www.ncc.re.kr/pr_list1.ncc?pageNum=${page}&searchKey=total&searchValue=`,
+            parse: (body) => parseNccBoard(body, '국립암센터', true),
         });
     }
     sources.push({
@@ -326,7 +326,8 @@ async function collectArticles(keyword: string, signal: AbortSignal) {
     const read = (url: string) => {
         if (!url.includes('/pr_list1.ncc')) return fetchText(url, limit);
         // The site mixes up press lists that are asked for at the same moment, so each waits for the one before.
-        const body = lastPressList.then(() => fetchText(url, limit));
+        // One that does not answer is given up early enough to leave time for the next.
+        const body = lastPressList.then(() => fetchText(url, AbortSignal.any([limit, AbortSignal.timeout(4000)])));
         lastPressList = body.catch(() => undefined);
         return body;
     };

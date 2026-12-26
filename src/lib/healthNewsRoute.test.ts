@@ -15,10 +15,10 @@ type FetchSource = (url: string, init: RequestInit & { next?: { revalidate: numb
 type Route = { GET: (request: NextRequestType) => Promise<Response> };
 
 // Load the actual route with isolated upstream transport; Next responses and parsers stay real.
-function loadRoute(fetcher: FetchSource): Route {
+function loadRoute(fetcher: FetchSource, limits: Pick<typeof AbortSignal, 'any' | 'timeout'> = AbortSignal): Route {
     const route = {} as Route;
     runInNewContext(compiledRoute, {
-        exports: route, fetch: fetcher, AbortSignal, URL,
+        exports: route, fetch: fetcher, AbortSignal: limits, URL,
         require: (name: string) => {
             if (name === 'next/server') return { NextResponse };
             if (name === '@/lib/alertArticles') return articles;
@@ -27,6 +27,35 @@ function loadRoute(fetcher: FetchSource): Route {
     });
     return route;
 }
+
+/** Time limits that run out only when the test lets that much time pass. */
+function handClock() {
+    let now = 0;
+    const running: Array<{ endsAt: number; stop: () => void }> = [];
+    const settle = async () => { for (let turn = 0; turn < 20; turn += 1) await new Promise((resolve) => setImmediate(resolve)); };
+    return {
+        limits: {
+            any: (signals: AbortSignal[]) => AbortSignal.any(signals),
+            timeout: (ms: number) => {
+                const controller = new AbortController();
+                running.push({ endsAt: now + ms, stop: () => controller.abort(new DOMException('Too slow', 'TimeoutError')) });
+                return controller.signal;
+            },
+        },
+        pass: async (ms: number) => {
+            await settle();
+            now += ms;
+            running.filter((limit) => limit.endsAt <= now).forEach((limit) => limit.stop());
+            await settle();
+        },
+    };
+}
+
+/** Like a server that never answers: the request only ends when it is given up. */
+const noAnswer = (init: RequestInit) => new Promise<Response>((_resolve, reject) => {
+    if (init.signal?.aborted) return reject(init.signal.reason);
+    init.signal?.addEventListener('abort', () => reject(init.signal?.reason), { once: true });
+});
 
 const publishedAt = new Date(Date.now() - 60_000).toISOString();
 const publicationDay = publishedAt.slice(0, 10);
@@ -142,6 +171,43 @@ test('press lists are read in turn, because the site mixes up lists that are ask
     assert.equal(asked, 3, 'two pages and the search for this illness');
     assert.equal(payload.partial, false);
     assert.deepEqual(payload.items.map((item: { title: string }) => item.title).sort(), ['유방암 환자 교육 1', '유방암 환자 교육 2', '유방암 환자 교육 3']);
+});
+
+test('a press list that never answers or fails does not keep the next one from being read', async () => {
+    const asked: string[] = [];
+    const clock = handClock();
+    const route = loadRoute(async (url, init) => {
+        if (!url.includes('/pr_list1.ncc')) return new Response(sourceBody(url, '도서관 행사 일정 안내'));
+        const list = url.includes('pageNum=2') ? 'second page' : url.endsWith('searchValue=') ? 'first page' : 'this illness';
+        asked.push(list);
+        if (list === 'this illness') return noAnswer(init);
+        if (list === 'first page') return new Response('Service unavailable', { status: 503 });
+        return new Response(sourceBody(url, '유방암 환자 교육 일정'));
+    }, clock.limits);
+    const pending = route.GET(new NextRequest('http://localhost/api/custom-alerts?cancerType=유방암'));
+    await clock.pass(3900);
+    assert.deepEqual(asked, ['this illness'], 'the most useful list is asked for first');
+    await clock.pass(100);
+    assert.deepEqual(asked, ['this illness', 'first page', 'second page']);
+    const payload = await (await pending).json();
+    assert.equal(payload.partial, true);
+    assert.deepEqual(payload.items.map((item: { title: string }) => item.title), ['유방암 환자 교육 일정']);
+});
+
+test('health news gives up after eight seconds in all, however many sources never answer', async () => {
+    let asked = 0;
+    const clock = handClock();
+    const route = loadRoute(async (_url, init) => { asked += 1; return noAnswer(init); }, clock.limits);
+    let status = 0;
+    void route.GET(new NextRequest('http://localhost/api/custom-alerts?cancerType=유방암')).then((response) => { status = response.status; });
+    await clock.pass(4000);
+    await clock.pass(3900);
+    assert.equal(status, 0);
+    await clock.pass(100);
+    assert.equal(status, 503);
+    const askedInTime = asked;
+    await clock.pass(60_000);
+    assert.equal(asked, askedInTime, 'nothing is asked for after giving up');
 });
 
 test('a title with an impossible character code does not drop the other articles from that source', async () => {
