@@ -102,17 +102,16 @@ async function fetchKcdRows(query: string) {
             signal: controller.signal,
         });
         if (!response.ok) {
-            return [] as KcdSearchRow[];
+            throw new Error(`KCD search answered ${response.status}`);
         }
 
+        // A word that matches nothing comes back as an empty list, so any other shape is an outage.
         const payload = (await response.json()) as unknown;
         if (!Array.isArray(payload)) {
-            return [] as KcdSearchRow[];
+            throw new Error('KCD search returned an unexpected shape');
         }
 
         return payload as KcdSearchRow[];
-    } catch {
-        return [] as KcdSearchRow[];
     } finally {
         clearTimeout(timeoutId);
     }
@@ -129,8 +128,9 @@ function buildSearchVariants(query: string) {
         if (!next) {
             return;
         }
-        const key = normalizeText(next);
-        if (!key || seen.has(key)) {
+        // Spaces and slashes count here: the same name without them is a search of its own.
+        const key = next.toLowerCase();
+        if (!normalizeText(next) || seen.has(key)) {
             return;
         }
         seen.add(key);
@@ -185,7 +185,7 @@ async function fetchRowsByVariants(variants: SearchVariant[]) {
         });
     });
 
-    return candidates;
+    return { candidates, failed: settled.some((result) => result.status === 'rejected') };
 }
 
 function scoreCandidate(query: string, candidate: CandidateRow) {
@@ -256,7 +256,6 @@ function scoreCandidate(query: string, candidate: CandidateRow) {
 }
 
 function mapKcdRowsToItems(query: string, candidates: CandidateRow[]) {
-    const normalizedQuery = normalizeText(query);
     const merged = new Map<
         string,
         {
@@ -287,10 +286,8 @@ function mapKcdRowsToItems(query: string, candidates: CandidateRow[]) {
             return;
         }
         const variantKey = normalizeText(candidate.variant.query);
-        const candidateAliases = uniqueAliases([englishName, candidate.variant.query]);
-        if (nextScore >= 220 && normalizeText(candidate.variant.query) !== normalizedQuery) {
-            candidateAliases.push(query.trim());
-        }
+        // Never add the typed word itself: the profile saves whichever disease carries it as a name.
+        const candidateAliases = uniqueAliases([englishName]);
 
         const existing = merged.get(key);
         if (!existing) {
@@ -344,8 +341,11 @@ export async function GET(request: NextRequest) {
 
     const query = queryRaw.slice(0, MAX_QUERY_LENGTH);
     const variants = buildSearchVariants(query);
-    const candidates = await fetchRowsByVariants(variants);
+    const { candidates, failed } = await fetchRowsByVariants(variants);
     const items = mapKcdRowsToItems(query, candidates);
+    if (failed && items.length === 0) {
+        return NextResponse.json({ items }, { status: 502 });
+    }
 
     return NextResponse.json({
         items,

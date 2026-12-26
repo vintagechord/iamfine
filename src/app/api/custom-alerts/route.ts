@@ -1,26 +1,37 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { filterAlertArticles, normalizeArticleUrl, type AlertArticle } from '@/lib/alertArticles';
+import { filterAlertArticles, normalizeArticleUrl, parseArticleDate, type AlertArticle } from '@/lib/alertArticles';
 
 const USER_AGENT =
     'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36';
 
-const FETCH_REVALIDATE_SECONDS = 60 * 60;
 const SOURCE_LIMIT = 20;
 const TOTAL_LIMIT = 60;
 const GENERAL_ALERT_KEYWORDS = ['암환자', '암 환자', '암생존자', '암 생존자', '항암', '영양', '식단', '식사', '돌봄', '환아'];
 
+// Short names also appear inside unrelated words such as 폐경, 중간엽, 고위험, 원위부 and 림프절.
 const CANCER_PROFILE_KEYWORDS: Array<{ pattern: RegExp; keywords: string[] }> = [
     { pattern: /유방|breast/, keywords: ['유방암', '유방', 'breast cancer'] },
     { pattern: /갑상선|thyroid/, keywords: ['갑상선암', '갑상선', 'thyroid cancer'] },
-    { pattern: /신장|신세포|kidney|renal/, keywords: ['신장암', '신장', 'renal cell carcinoma'] },
+    { pattern: /신장|콩팥|신세포|kidney|renal/, keywords: ['신장암', '신장', 'renal cell carcinoma'] },
     { pattern: /자궁경부|cervical/, keywords: ['자궁경부암', '자궁경부', 'cervical cancer'] },
-    { pattern: /폐|lung/, keywords: ['폐암', '폐', 'lung cancer'] },
-    { pattern: /간|담도|liver|biliary/, keywords: ['간암', '담도암', 'liver cancer'] },
+    { pattern: /폐(?!경)|lung/, keywords: ['폐암', '폐', 'lung cancer'] },
+    { pattern: /간(?!엽|질|위험)|담도|liver|biliary/, keywords: ['간암', '담도암', 'liver cancer'] },
     { pattern: /대장|결장|직장|colon|colorectal/, keywords: ['대장암', '결장암', 'colorectal cancer'] },
-    { pattern: /위|식도|gastric|esophageal/, keywords: ['위암', '식도암', 'gastric cancer'] },
+    { pattern: /위(?:암|선암)|(?<![부원])위(?!험|치)|식도|gastric|esophageal/, keywords: ['위암', '식도암', 'gastric cancer'] },
     { pattern: /췌장|pancreas|pancreatic/, keywords: ['췌장암', '췌장', 'pancreatic cancer'] },
-    { pattern: /림프|백혈병|골수종|hematologic|lymphoma|leukemia|myeloma/, keywords: ['혈액암', '림프종', '백혈병'] },
+    { pattern: /림프(?:종|암)|백혈병|골수종|hematologic|lymphoma|leukemia|myeloma/, keywords: ['혈액암', '림프종', '백혈병'] },
 ];
+
+const NAMED_CHARACTERS: Record<string, string> = {
+    apos: "'", lsquo: '‘', rsquo: '’', ldquo: '“', rdquo: '”', middot: '·', hellip: '…', ndash: '–', mdash: '—',
+};
+// Both institution boards answer a search that matches nothing with an empty table.
+const EMPTY_SEARCH_RESULT = /<tbody>\s*(?:<tr class="no-data"[\s\S]*?<\/tr>\s*)?<\/tbody>/i;
+
+/** Leave impossible character numbers as written; decoding them throws and would lose the whole feed. */
+function decodeCharacter(entity: string, code: number) {
+    return code > 0 && code <= 0x10ffff ? String.fromCodePoint(code) : entity;
+}
 
 function decodeHtml(raw: string) {
     return raw
@@ -30,15 +41,10 @@ function decodeHtml(raw: string) {
         .replace(/&gt;/g, '>')
         .replace(/&quot;/g, '"')
         .replace(/&nbsp;/g, ' ')
+        .replace(/&(apos|[lr][sd]quo|middot|hellip|[nm]dash);/g, (_entity, name: string) => NAMED_CHARACTERS[name])
         .replace(/&#0*39;/g, "'")
-        .replace(/&#x([0-9a-f]+);/gi, (_, value: string) => {
-            const code = Number.parseInt(value, 16);
-            return Number.isFinite(code) ? String.fromCodePoint(code) : _;
-        })
-        .replace(/&#(\d+);/g, (_, value: string) => {
-            const code = Number.parseInt(value, 10);
-            return Number.isFinite(code) ? String.fromCodePoint(code) : _;
-        });
+        .replace(/&#x([0-9a-f]+);/gi, (entity, value: string) => decodeCharacter(entity, Number.parseInt(value, 16)))
+        .replace(/&#(\d+);/g, (entity, value: string) => decodeCharacter(entity, Number.parseInt(value, 10)));
 }
 
 function cleanText(raw: string) {
@@ -83,7 +89,8 @@ function uniqueNonEmpty(values: string[]) {
 function buildCancerKeywords(cancerType: string) {
     const raw = cancerType.trim();
     const compact = raw.replace(/\s+/g, '');
-    const keywords = [raw, compact];
+    // 고위험 전립선암 or 유방암(림프절 전이) is also news about the cancer named inside.
+    const keywords = [raw, compact, ...raw.split(/[\s(),/]+/).filter((word) => word.endsWith('암'))];
 
     if (compact.endsWith('암') && compact.length > 2) {
         keywords.push(compact.slice(0, -1));
@@ -268,7 +275,8 @@ async function fetchText(url: string, signal: AbortSignal) {
             'User-Agent': USER_AGENT,
             Accept: 'text/html,application/xml,text/xml;q=0.9,*/*;q=0.8',
         },
-        next: { revalidate: FETCH_REVALIDATE_SECONDS },
+        // A cached page would be shown as just updated; each browser already keeps its own copy for an hour.
+        cache: 'no-store',
         signal: AbortSignal.any([signal, AbortSignal.timeout(8000)]),
     });
 
@@ -281,7 +289,7 @@ async function fetchText(url: string, signal: AbortSignal) {
 
 async function collectArticles(keyword: string, signal: AbortSignal) {
     signal.throwIfAborted();
-    const sources: Array<{ url: string; parse: (body: string) => AlertArticle[] }> = [
+    const sources: Array<{ url: string; parse: (body: string) => AlertArticle[]; isSearch?: boolean }> = [
         { url: 'https://www.cancer.go.kr/', parse: parseCancerNotices },
         { url: 'https://www.nhis.or.kr/nhis/index.do', parse: parseNhisNotices },
         { url: 'https://www.kdca.go.kr/bbs/kdca/41/rssList.do?row=100', parse: (body) => parseRssItems(body, '질병관리청', 'https://www.kdca.go.kr') },
@@ -299,11 +307,13 @@ async function collectArticles(keyword: string, signal: AbortSignal) {
         sources.push({
             url: `https://www.ncc.re.kr/pr_list1.ncc?pageNum=1&searchKey=total&searchValue=${encodeURIComponent(keyword)}`,
             parse: (body) => parseNccBoard(body, '국립암센터', true),
+            isSearch: true,
         });
     }
     sources.push({
         url: `https://www.nhis.or.kr/nhis/together/wbhaea01600m01.do?mode=list&srSearchKey=article_title_text&srSearchVal=${encodeURIComponent(keyword)}&article.offset=0&articleLimit=20`,
         parse: (body) => parseNhisBoardSearch(body, '국민건강보험', 'https://www.nhis.or.kr/nhis/together/wbhaea01600m01.do'),
+        isSearch: true,
     });
     for (const query of buildGoogleNewsQueries(keyword)) {
         sources.push({
@@ -313,9 +323,11 @@ async function collectArticles(keyword: string, signal: AbortSignal) {
     }
     const results = await Promise.allSettled(sources.map(async (source) => {
         const body = await fetchText(source.url, signal);
-        const items = source.parse(body);
+        // Articles without a readable date are never shown, so a source left with none has changed its layout.
+        const items = source.parse(body).filter((item) => parseArticleDate(item.publishedAt) !== null);
         // HTML error pages and changed board layouts should not masquerade as a successful empty feed.
-        if (!items.length && !/<(?:rss|feed)\b/i.test(body)) throw new Error('Source layout unavailable');
+        const isEmptyFeed = /<(?:rss|feed)\b/i.test(body) || (source.isSearch && EMPTY_SEARCH_RESULT.test(body));
+        if (!items.length && !isEmptyFeed) throw new Error('Source layout unavailable');
         return items;
     }));
     signal.throwIfAborted();

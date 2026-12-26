@@ -52,7 +52,9 @@ test('health news route preserves personalized selection and returns a private, 
     let sourceCount = 0;
     const route = loadRoute(async (url, init) => {
         sourceCount += 1;
-        assert.equal(init.next?.revalidate, 3600);
+        // The answer is labelled with the time it was made, so it must not contain an older cached page.
+        assert.equal(init.cache, 'no-store');
+        assert.equal(init.next, undefined);
         assert.equal(init.signal?.aborted, false);
         let body = sourceBody(url, '유방암 환자 교육 일정');
         if (url.includes('news.google.com')) {
@@ -117,4 +119,72 @@ test('health news cancellation propagates to every upstream and never returns a 
     assert.equal(response.status, 503);
     assert.ok(signals.every((signal) => signal.aborted));
     assert.equal((await response.json()).updatedAt, undefined);
+});
+
+test('a title with an impossible character code does not drop the other articles from that source', async () => {
+    const item = (title: string, id: number) => `<item><title>${title}</title><link>https://ncc.re.kr/news-${id}</link><pubDate>${publishedAt}</pubDate></item>`;
+    const route = loadRoute(async (url) => new Response(url.includes('news.google.com')
+        ? `<rss><channel>${item('암환자 식단 상담 안내 &#99999999; &#x110000;', 1)}${item('암환자 겨울철 영양 관리 요령', 2)}</channel></rss>`
+        : sourceBody(url, '도서관 행사 일정 안내')));
+    const payload = await (await route.GET(new NextRequest('http://localhost/api/custom-alerts?mode=general'))).json();
+    assert.equal(payload.partial, false);
+    assert.equal(payload.items.length, 2);
+});
+
+test('one syllable cancer names do not match unrelated words', async () => {
+    const titlesFor = async (cancerType: string, title: string) => {
+        const route = loadRoute(async (url) => new Response(sourceBody(url, title)));
+        const payload = await (await route.GET(new NextRequest(`http://localhost/api/custom-alerts?cancerType=${encodeURIComponent(cancerType)}`))).json();
+        return payload.items.length;
+    };
+    assert.equal(await titlesFor('폐경 후 유방암', '폐암 신약 임상 결과 발표'), 0);
+    assert.equal(await titlesFor('고위험 전립선암', '위암 신약 임상 결과 발표'), 0);
+    assert.equal(await titlesFor('악성 중간엽 종양', '간암 신약 임상 결과 발표'), 0);
+    assert.ok(await titlesFor('비소세포폐암', '폐암 신약 임상 결과 발표') > 0);
+    assert.ok(await titlesFor('위선암', '위암 신약 임상 결과 발표') > 0);
+    assert.ok(await titlesFor('간세포암', '간암 신약 임상 결과 발표') > 0);
+    assert.equal(await titlesFor('유방암(림프절 전이)', '백혈병 신약 임상 결과 발표'), 0);
+    assert.equal(await titlesFor('원위부 담관암', '위암 신약 임상 결과 발표'), 0);
+    assert.equal(await titlesFor('중간위험 전립선암', '간암 신약 임상 결과 발표'), 0);
+    assert.ok(await titlesFor('상부 위암', '위암 신약 임상 결과 발표') > 0);
+    assert.ok(await titlesFor('분문부 위암', '위암 신약 임상 결과 발표') > 0);
+    assert.ok(await titlesFor('분문부 위선암', '위암 신약 임상 결과 발표') > 0);
+    assert.ok(await titlesFor('악성 림프종', '림프종 신약 임상 결과 발표') > 0);
+    assert.ok(await titlesFor('급성 림프구성 백혈병', '백혈병 신약 임상 결과 발표') > 0);
+    assert.equal(await titlesFor('유방암 림프전이', '림프종 신약 임상 결과 발표'), 0);
+    // Words typed around the name must not hide the news about it.
+    for (const [cancerType, cancer] of [['고위험 전립선암', '전립선암'], ['원위부 담관암', '담관암'], ['폐경 후 난소암', '난소암'], ['갑상선암(림프절 전이)', '갑상선암']]) {
+        assert.ok(await titlesFor(cancerType, `${cancer} 신약 임상 결과 발표`) > 0, cancerType);
+    }
+    assert.ok(await titlesFor('콩팥암', '신장암 신약 임상 결과 발표') > 0);
+});
+
+test('a cancer name search that finds nothing is not reported as an unavailable source', async () => {
+    const load = async (emptyBoard: string, emptySearch: string) => {
+        const route = loadRoute(async (url) => new Response(
+            url.includes('pr_list1.ncc') && url.includes('pageNum=1&searchKey=total&searchValue=%') ? emptyBoard
+                : url.includes('wbhaea01600m01.do') ? emptySearch : sourceBody(url, '암환자 교육 일정 안내')
+        ));
+        return (await route.GET(new NextRequest('http://localhost/api/custom-alerts?cancerType=드문암'))).json();
+    };
+    const table = (rows: string) => `<table class="bbs_list"><thead><tr><th>제목</th></tr></thead><tbody>${rows}</tbody></table>`;
+    const noData = table('\n<tr class="no-data">\n<td class="b-no-post" colspan="6">등록된 글이 없습니다.</td></tr>\n');
+    assert.equal((await load(table('\n'), noData)).partial, false);
+    assert.equal((await load('<html>점검 중입니다</html>', noData)).partial, true);
+    assert.equal((await load(table('\n'), '<html>점검 중입니다</html>')).partial, true);
+});
+
+test('a source whose dates can no longer be read is reported instead of silently disappearing', async () => {
+    const route = loadRoute(async (url) => new Response(url === 'https://www.cancer.go.kr/'
+        ? sourceBody(url, '암환자 교육 일정 안내').replace('class="date"', 'class="day"')
+        : sourceBody(url, '암환자 교육 일정 안내')));
+    const payload = await (await route.GET(new NextRequest('http://localhost/api/custom-alerts?mode=general'))).json();
+    assert.equal(payload.partial, true);
+});
+
+test('titles show punctuation that the institutions send as named characters', async () => {
+    const route = loadRoute(async (url) => new Response(sourceBody(url, '암환자 영양&middot;식사 &lsquo;함께&rsquo; 안내&hellip;')));
+    const payload = await (await route.GET(new NextRequest('http://localhost/api/custom-alerts?mode=general'))).json();
+    assert.ok(payload.items.length > 0);
+    assert.ok(payload.items.every((item: { title: string }) => item.title === '암환자 영양·식사 ‘함께’ 안내…'), JSON.stringify(payload.items.map((item: { title: string }) => item.title)));
 });
