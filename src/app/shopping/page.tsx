@@ -22,8 +22,14 @@ import {
 import { parseAdditionalConditionsFromUnknown, type AdditionalCondition } from '@/lib/additionalConditions';
 import { hasMedicationCabinet } from '@/lib/medicationCabinet';
 import { applyFoodPersonalization, hasRenalDietRestrictions, parseFoodPersonalization, readFoodPersonalization } from '@/lib/personalization';
-import { getAuthSessionUser, hasSupabaseEnv, supabase } from '@/lib/supabaseClient';
-import { buildDietRecordContext, applyMealRecordGuidance } from '@/lib/dietRecordContext';
+import LoadFailed from '@/components/LoadFailed';
+import { patchAccountMetadata, readAccount, readAccountScope } from '@/lib/accountMetadata';
+import { isSignedOut } from '@/lib/authErrors';
+import { hasSupabaseEnv, supabase } from '@/lib/supabaseClient';
+import { settleActiveStage } from '@/lib/treatmentStages';
+import { addSent, joinMemo, parseUnsentMemo, type UnsentMemo } from '@/lib/shoppingMemo';
+import { useKoreaToday } from '@/lib/useKoreaToday';
+import { buildDietRecordContext, applyMealRecordGuidance, recordsLowIntake } from '@/lib/dietRecordContext';
 
 type StageStatus = 'planned' | 'active' | 'completed';
 
@@ -119,8 +125,8 @@ const STORAGE_PREFIX = 'diet-store-v2';
 const TREATMENT_META_PREFIX = 'treatment-meta-v1';
 const SHOPPING_MEMO_PREFIX = 'shopping-memo-v1';
 const DIET_DAILY_LOGS_TABLE = 'diet_daily_logs';
-const USER_METADATA_NAMESPACE = 'iamfine';
 const DATE_KEY_PATTERN = /^\d{4}-\d{2}-\d{2}$/;
+const PLAN_DATE_PATTERN = /^(19|20)\d{2}-\d{2}-\d{2}$/;
 const TWO_WEEK_DAYS = 14;
 const PREFERENCE_KEYS = new Set<PreferenceType>(PREFERENCE_OPTIONS.map((option) => option.key));
 
@@ -168,35 +174,40 @@ const INGREDIENT_RULES: Array<{ pattern: RegExp; ingredient: string }> = [
     { pattern: /렌틸콩밥|렌틸콩|렌틸/, ingredient: '렌틸콩' },
     { pattern: /퀴노아잡곡밥|퀴노아/, ingredient: '퀴노아' },
     { pattern: /곤드레밥|곤드레/, ingredient: '곤드레나물' },
-    { pattern: /죽/, ingredient: '쌀' },
+    { pattern: /(?:^|[^밀])죽|쌀밥|진밥|곤드레밥|덮밥|국밥|초밥/, ingredient: '쌀' },
     { pattern: /달걀두부|두부달걀/, ingredient: '달걀' },
     { pattern: /달걀두부|두부달걀/, ingredient: '두부' },
     { pattern: /닭가슴살/, ingredient: '닭가슴살' },
     { pattern: /닭안심/, ingredient: '닭안심' },
+    { pattern: /닭고기|닭죽|치킨/, ingredient: '닭고기' },
+    { pattern: /오리고기/, ingredient: '오리고기' },
     { pattern: /소고기/, ingredient: '소고기' },
     { pattern: /돼지안심|돼지고기/, ingredient: '돼지안심' },
     { pattern: /연어/, ingredient: '연어' },
-    { pattern: /흰살생선|생선찜|생선숙회|생선초밥/, ingredient: '흰살생선' },
+    { pattern: /생선/, ingredient: '흰살생선' },
+    { pattern: /새우/, ingredient: '새우' },
+    { pattern: /오징어/, ingredient: '오징어' },
     { pattern: /대구살|대구/, ingredient: '대구살' },
     { pattern: /고등어/, ingredient: '고등어' },
     { pattern: /두부|연두부/, ingredient: '두부' },
-    { pattern: /달걀|계란/, ingredient: '달걀' },
-    { pattern: /콩/, ingredient: '콩류' },
+    { pattern: /달걀|계란|에그/, ingredient: '달걀' },
+    { pattern: /(?:^|[^틸리두])콩(?!나물)/, ingredient: '콩류' },
     { pattern: /병아리콩/, ingredient: '병아리콩' },
     { pattern: /요거트|그릭요거트/, ingredient: '무가당 요거트' },
     { pattern: /두유/, ingredient: '무가당 두유' },
     { pattern: /리코타치즈|리코타/, ingredient: '리코타치즈' },
     { pattern: /오트밀/, ingredient: '오트밀' },
     { pattern: /브로콜리/, ingredient: '브로콜리' },
-    { pattern: /버섯/, ingredient: '버섯' },
+    { pattern: /^(?!.*새송이).*버섯/, ingredient: '버섯' },
     { pattern: /시금치/, ingredient: '시금치' },
     { pattern: /오이/, ingredient: '오이' },
     { pattern: /당근/, ingredient: '당근' },
     { pattern: /애호박/, ingredient: '애호박' },
     { pattern: /단호박/, ingredient: '단호박' },
     { pattern: /양배추/, ingredient: '양배추' },
-    { pattern: /배추/, ingredient: '배추' },
-    { pattern: /(?:^|\s)무(?:\s|$)|무피클/, ingredient: '무' },
+    { pattern: /(?:^|[^양])배추/, ingredient: '배추' },
+    { pattern: /(?:^|\s)무(?:\s|$|나물|맑은|국)|무피클/, ingredient: '무' },
+    { pattern: /양파/, ingredient: '양파' },
     { pattern: /미나리/, ingredient: '미나리' },
     { pattern: /토마토/, ingredient: '토마토' },
     { pattern: /가지/, ingredient: '가지' },
@@ -209,7 +220,7 @@ const INGREDIENT_RULES: Array<{ pattern: RegExp; ingredient: string }> = [
     { pattern: /완두콩/, ingredient: '완두콩' },
     { pattern: /옥수수/, ingredient: '옥수수' },
     { pattern: /레몬/, ingredient: '레몬' },
-    { pattern: /나물/, ingredient: '나물채소' },
+    { pattern: /(?:^|\s)나물/, ingredient: '나물채소' },
     { pattern: /숙주/, ingredient: '숙주' },
     { pattern: /콩나물/, ingredient: '콩나물' },
     { pattern: /연근/, ingredient: '연근' },
@@ -224,7 +235,8 @@ const INGREDIENT_RULES: Array<{ pattern: RegExp; ingredient: string }> = [
     { pattern: /또띠아/, ingredient: '통밀 또띠아' },
     { pattern: /피자/, ingredient: '통밀 또띠아' },
     { pattern: /피자/, ingredient: '채소믹스' },
-    { pattern: /국수|소면|면|파스타|라면/, ingredient: '면류' },
+    { pattern: /샌드위치/, ingredient: '통밀 식빵' },
+    { pattern: /국수|우동|소면|면|파스타|라면/, ingredient: '면류' },
     { pattern: /제철 과일|과일/, ingredient: '제철 과일' },
     { pattern: /바나나/, ingredient: '바나나' },
     { pattern: /사과/, ingredient: '사과' },
@@ -246,10 +258,10 @@ const INGREDIENT_RULES: Array<{ pattern: RegExp; ingredient: string }> = [
 const QUANTITY_RULES: Array<{ pattern: RegExp; rule: QuantityRule }> = [
     { pattern: /^감자$/, rule: { kind: 'count', unit: '개', perUse: 1 } },
     { pattern: /현미|잡곡쌀|귀리|보리|흑미|기장|수수|렌틸콩|퀴노아|쌀/, rule: { kind: 'weight', perUseGram: 70, preferKg: true } },
-    { pattern: /닭가슴살|닭안심/, rule: { kind: 'weight', perUseGram: 100 } },
-    { pattern: /소고기|돼지안심/, rule: { kind: 'weight', perUseGram: 90 } },
-    { pattern: /연어/, rule: { kind: 'weight', perUseGram: 100 } },
-    { pattern: /흰살생선|고등어|대구살/, rule: { kind: 'count', unit: '마리', perUse: 0.5 } },
+    { pattern: /닭가슴살|닭안심|닭고기/, rule: { kind: 'weight', perUseGram: 100 } },
+    { pattern: /소고기|돼지안심|오리고기/, rule: { kind: 'weight', perUseGram: 90 } },
+    { pattern: /연어|새우/, rule: { kind: 'weight', perUseGram: 100 } },
+    { pattern: /흰살생선|고등어|대구살|오징어/, rule: { kind: 'count', unit: '마리', perUse: 0.5 } },
     { pattern: /두부/, rule: { kind: 'count', unit: '모', perUse: 0.5 } },
     { pattern: /달걀/, rule: { kind: 'count', unit: '알', perUse: 1 } },
     { pattern: /콩류|병아리콩/, rule: { kind: 'weight', perUseGram: 40 } },
@@ -260,7 +272,7 @@ const QUANTITY_RULES: Array<{ pattern: RegExp; rule: QuantityRule }> = [
     { pattern: /브로콜리/, rule: { kind: 'count', unit: '송이', perUse: 0.5 } },
     { pattern: /버섯/, rule: { kind: 'weight', perUseGram: 60 } },
     { pattern: /시금치|나물채소|상추|미나리|냉이|달래|두릅|쑥|곤드레나물|숙주|콩나물|청경채/, rule: { kind: 'weight', perUseGram: 70 } },
-    { pattern: /오이|당근|애호박|가지|토마토|파프리카/, rule: { kind: 'count', unit: '개', perUse: 0.5 } },
+    { pattern: /오이|당근|애호박|가지|토마토|파프리카|양파/, rule: { kind: 'count', unit: '개', perUse: 0.5 } },
     { pattern: /연근|우엉|새송이버섯/, rule: { kind: 'weight', perUseGram: 70 } },
     { pattern: /단호박/, rule: { kind: 'count', unit: '통', perUse: 0.25 } },
     { pattern: /양배추/, rule: { kind: 'count', unit: '통', perUse: 0.25 } },
@@ -270,6 +282,7 @@ const QUANTITY_RULES: Array<{ pattern: RegExp; rule: QuantityRule }> = [
     { pattern: /마른미역/, rule: { kind: 'weight', perUseGram: 10 } },
     { pattern: /멸치/, rule: { kind: 'weight', perUseGram: 15 } },
     { pattern: /통밀 또띠아/, rule: { kind: 'count', unit: '장', perUse: 1 } },
+    { pattern: /통밀 식빵/, rule: { kind: 'count', unit: '장', perUse: 2 } },
     { pattern: /면류/, rule: { kind: 'weight', perUseGram: 90 } },
     { pattern: /바나나|사과|배|키위|복숭아|자두|감|귤/, rule: { kind: 'count', unit: '개', perUse: 0.5 } },
     { pattern: /딸기|베리류|제철 과일/, rule: { kind: 'weight', perUseGram: 80 } },
@@ -555,72 +568,52 @@ function isDietLogTableMissingError(raw: unknown) {
 }
 
 function readIamfineMetadata(raw: unknown) {
-    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
-        return {
-            treatmentMeta: null as TreatmentMeta | null,
-            medications: [] as string[],
-            medicationSchedules: [] as MedicationSchedule[],
-            additionalConditions: [] as AdditionalCondition[],
-            dailyPreferences: {} as Record<string, PreferenceType[]>,
-            shoppingMemo: '',
-            dailyLogs: {} as Record<string, DayLog>,
-        };
-    }
-
-    const root = raw as Record<string, unknown>;
-    const namespaced = root[USER_METADATA_NAMESPACE];
-    if (!namespaced || typeof namespaced !== 'object' || Array.isArray(namespaced)) {
-        return {
-            treatmentMeta: null as TreatmentMeta | null,
-            medications: [] as string[],
-            medicationSchedules: [] as MedicationSchedule[],
-            additionalConditions: [] as AdditionalCondition[],
-            dailyPreferences: {} as Record<string, PreferenceType[]>,
-            shoppingMemo: '',
-            dailyLogs: {} as Record<string, DayLog>,
-        };
-    }
-
-    const scoped = namespaced as Record<string, unknown>;
+    const scoped = readAccountScope(raw);
     return {
         treatmentMeta: parseTreatmentMetaFromUnknown(scoped.treatmentMeta),
         medications: parseMedicationNamesFromUnknown(scoped.medications),
         medicationSchedules: parseMedicationSchedulesFromUnknown(scoped.medicationSchedules),
         additionalConditions: parseAdditionalConditionsFromUnknown(scoped.additionalConditions),
         dailyPreferences: normalizeDailyPreferencesRecord(scoped.dailyPreferences),
-        shoppingMemo: typeof scoped.shoppingMemo === 'string' ? scoped.shoppingMemo : '',
+        // null means never saved. An empty memo was cleared on purpose and has to stay cleared.
+        shoppingMemo: typeof scoped.shoppingMemo === 'string' ? scoped.shoppingMemo : null,
         dailyLogs: parseMetadataDailyLogsFromUnknown(scoped.dailyLogs),
-    };
-}
-
-function buildUpdatedUserMetadata(
-    raw: unknown,
-    patch: Partial<{
-        shoppingMemo: string;
-        dailyPreferences: Record<string, PreferenceType[]>;
-    }>
-) {
-    const root =
-        raw && typeof raw === 'object' && !Array.isArray(raw)
-            ? (raw as Record<string, unknown>)
-            : ({} as Record<string, unknown>);
-    const existingNamespacedRaw = root[USER_METADATA_NAMESPACE];
-    const existingNamespaced =
-        existingNamespacedRaw && typeof existingNamespacedRaw === 'object' && !Array.isArray(existingNamespacedRaw)
-            ? (existingNamespacedRaw as Record<string, unknown>)
-            : {};
-
-    return {
-        ...root,
-        [USER_METADATA_NAMESPACE]: {
-            ...existingNamespaced,
-            ...patch,
-        },
     };
 }
 
 function getShoppingMemoKey(userId: string | null) {
     return userId ? `${SHOPPING_MEMO_PREFIX}:${userId}` : `${SHOPPING_MEMO_PREFIX}:guest`;
+}
+
+function getUnsentMemoKey(userId: string) {
+    return `${SHOPPING_MEMO_PREFIX}-unsent:${userId}`;
+}
+
+/** The memo stays on this device until the account has it. Returns the memo now in the account, or null when it was not saved. */
+async function saveMemoToAccount(userId: string, request: UnsentMemo) {
+    const { memo, before, sent } = request;
+    const unsentKey = getUnsentMemoKey(userId);
+    const unsent = JSON.stringify(addSent(request));
+    try {
+        localStorage.setItem(unsentKey, unsent);
+    } catch {
+        // A full device can still save to the account.
+    }
+    const saved = await patchAccountMetadata(userId, (scoped) => ({
+        shoppingMemo: joinMemo(before, memo, typeof scoped.shoppingMemo === 'string' ? scoped.shoppingMemo : '', sent),
+    }));
+    if (!saved) {
+        console.error('장보기 메모 서버 저장 실패');
+        return null;
+    }
+    if (localStorage.getItem(unsentKey) === unsent) localStorage.removeItem(unsentKey);
+    return readIamfineMetadata(saved).shoppingMemo ?? '';
+}
+
+/** After a save the box shows what the account holds. Text typed meanwhile stays and is then based on what was sent. */
+function afterMemoSave(request: UnsentMemo, saved: string | null) {
+    return (current: UnsentMemo): UnsentMemo => saved === null ? { ...current, sent: addSent(request).sent }
+        : current.memo === request.memo ? { memo: saved, before: saved } : { memo: current.memo, before: request.memo };
 }
 
 function normalizePreferences(value: unknown): PreferenceType[] {
@@ -855,11 +848,11 @@ function classifyItem(item: string): CategoryKey {
     if (/현미|잡곡쌀|귀리|보리|흑미|기장|수수|렌틸콩|퀴노아|쌀/.test(item)) {
         return '곡물/밥';
     }
-    if (/닭|소고기|돼지|연어|생선|고등어|대구|두부|달걀|콩/.test(item)) {
+    if (/닭|소고기|돼지|오리|연어|생선|고등어|대구|새우|오징어|두부|달걀|콩류|병아리콩/.test(item)) {
         return '단백질 식품';
     }
     if (
-        /브로콜리|버섯|시금치|오이|당근|감자|애호박|단호박|양배추|배추|무|미나리|채소|해초|토마토|가지|상추|나물|냉이|달래|두릅|아스파라거스|쑥|완두콩|옥수수|레몬|숙주|콩나물|연근|우엉|파프리카|청경채|새송이|곤드레/.test(
+        /브로콜리|버섯|시금치|오이|당근|감자|애호박|단호박|양배추|배추|양파|무|미나리|채소|해초|토마토|가지|상추|나물|냉이|달래|두릅|아스파라거스|쑥|완두콩|옥수수|레몬|숙주|콩나물|연근|우엉|파프리카|청경채|새송이|곤드레/.test(
             item
         )
     ) {
@@ -868,7 +861,7 @@ function classifyItem(item: string): CategoryKey {
     if (/미역|멸치/.test(item)) {
         return '국/수프 재료';
     }
-    if (/면류|또띠아/.test(item)) {
+    if (/면류|또띠아|식빵/.test(item)) {
         return '면·간편식';
     }
     return '기타';
@@ -1001,7 +994,7 @@ function buildPerishableWarnings(plans: DayPlan[], days: number) {
 
     const warnings: string[] = [];
 
-    if (/연어|생선|고등어|대구|참치|해산물/.test(mergedText)) {
+    if (/연어|생선|고등어|대구|참치|새우|오징어|해산물/.test(mergedText)) {
         warnings.push('생선류는 상하기 쉬워요. 1~2일 안에 먹을 분량만 먼저 사거나 냉동 보관해 주세요.');
     }
     if (/두부|요거트|두유|우유/.test(mergedText)) {
@@ -1022,9 +1015,10 @@ function buildPerishableWarnings(plans: DayPlan[], days: number) {
 }
 
 export default function ShoppingPage() {
-    const todayKey = formatDateKey(new Date());
+    const todayKey = useKoreaToday();
 
     const [loading, setLoading] = useState(true);
+    const [loadFailed, setLoadFailed] = useState(false);
     const [userId, setUserId] = useState<string | null>(null);
     const [profile, setProfile] = useState<ProfileRow | null>(null);
     const [treatmentMeta, setTreatmentMeta] = useState<TreatmentMeta | null>(null);
@@ -1037,10 +1031,13 @@ export default function ShoppingPage() {
     const [dailyPreferences, setDailyPreferences] = useState<Record<string, PreferenceType[]>>({});
     const [logs, setLogs] = useState<Record<string, DayLog>>({});
 
-    const [startDateKey, setStartDateKey] = useState(todayKey);
+    const [pickedStart, setPickedStart] = useState<string | null>(null);
+    // A year being typed passes through dates like 0202-12-26, which have no plan.
+    const startDateKey = pickedStart && PLAN_DATE_PATTERN.test(pickedStart) ? pickedStart : todayKey;
     const [rangeDays, setRangeDays] = useState(5);
     const [rangeDaysInput, setRangeDaysInput] = useState('5');
-    const [memo, setMemo] = useState('');
+    // `before` is the account's memo that the text in the box was written from.
+    const [memo, setMemo] = useState<UnsentMemo>({ memo: '', before: '' });
     const [memoSavedAt, setMemoSavedAt] = useState('');
     const [memoSaving, setMemoSaving] = useState(false);
     const [showPlanSummary, setShowPlanSummary] = useState(false);
@@ -1094,131 +1091,139 @@ export default function ShoppingPage() {
                 return;
             }
 
-            const { user, error: authError } = await getAuthSessionUser();
-            if (authError || !user) {
-                setUserId(null);
-                setProfile(null);
-                setTreatmentMeta(null);
-                setStageType('other');
-                setActiveStage(null);
-                setMedications([]);
-                setMedicationSchedules([]);
-                setAdditionalConditions([]);
-                setFoodPersonalization(parseFoodPersonalization(null));
-                setDailyPreferences({});
-                setLogs({});
-                setMemo(localStorage.getItem(getShoppingMemoKey(null)) ?? '');
+            try {
+                const { user, error: authError, metadataSource } = await readAccount();
+                if (authError || !user) {
+                    setUserId(null);
+                    setProfile(null);
+                    setTreatmentMeta(null);
+                    setStageType('other');
+                    setActiveStage(null);
+                    setMedications([]);
+                    setMedicationSchedules([]);
+                    setAdditionalConditions([]);
+                    setFoodPersonalization(parseFoodPersonalization(null));
+                    setDailyPreferences({});
+                    setLogs({});
+                    setMemo({ memo: localStorage.getItem(getShoppingMemoKey(null)) ?? '', before: '' });
+                    setLoadFailed(!isSignedOut(authError));
+                    return;
+                }
+
+                const uid = user.id;
+                setUserId(uid);
+                const metadata = readIamfineMetadata(user.user_metadata);
+                setFoodPersonalization(readFoodPersonalization(user.user_metadata));
+                const localTreatmentMeta = parseTreatmentMeta(localStorage.getItem(getTreatmentMetaKey(uid)));
+                const resolvedTreatmentMeta = metadata.treatmentMeta ?? localTreatmentMeta;
+                setTreatmentMeta(resolvedTreatmentMeta);
+                setAdditionalConditions(metadata.additionalConditions);
+
+                await settleActiveStage(supabase, uid);
+                const [{ data: profileData, error: profileError }, { data: stageData, error: stageError }] = await Promise.all([
+                    supabase
+                        .from('profiles')
+                        .select('user_id, birth_year, sex, height_cm, weight_kg, ethnicity')
+                        .eq('user_id', uid)
+                        .maybeSingle(),
+                    supabase
+                        .from('treatment_stages')
+                        .select('id, stage_type, stage_label, stage_order, status, created_at')
+                        .eq('user_id', uid)
+                        .order('stage_order', { ascending: true })
+                        .order('created_at', { ascending: true }),
+                ]);
+
+                // A list built without the treatment stage would look right but suit someone else.
+                if (profileError || stageError) throw profileError ?? stageError;
+
+                const rows = (stageData ?? []) as TreatmentStageRow[];
+                const activeStage = rows.find((row) => row.status === 'active') ?? rows[0];
+                setActiveStage(activeStage ?? null);
+                if (activeStage) {
+                    setStageType(activeStage.stage_type);
+                } else {
+                    setStageType('other');
+                }
+                setProfile((profileData as ProfileRow | null) ?? null);
+
+                let serverLogs: Record<string, DayLog> = {};
+                const { data: serverLogRows, error: serverLogsError } = await supabase
+                    .from(DIET_DAILY_LOGS_TABLE)
+                    .select('date_key, log_payload')
+                    .eq('user_id', uid)
+                    .order('date_key', { ascending: true });
+                if (serverLogsError) {
+                    // Without the records the plan would differ from the one on the diet screen.
+                    if (!isDietLogTableMissingError(serverLogsError)) throw serverLogsError;
+                } else {
+                    serverLogs = parseServerDietLogs(serverLogRows as unknown);
+                }
+                // Read after the last wait: a choice made meanwhile must not be written over below.
+                const parsed = parseDietStore(localStorage.getItem(getStoreKey(uid)));
+                const mergedLogs = {
+                    ...metadata.dailyLogs,
+                    ...parsed.logs,
+                    ...serverLogs,
+                };
+                const cabinetSaved = hasMedicationCabinet(user.user_metadata);
+                const resolvedMedications = cabinetSaved || metadata.medications.length > 0 ? metadata.medications : parsed.medications;
+                const resolvedMedicationSchedules =
+                    cabinetSaved || metadata.medicationSchedules.length > 0 ? metadata.medicationSchedules : parsed.medicationSchedules;
+                // Same order as the diet screen: this device holds the latest choice.
+                const resolvedDailyPreferences =
+                    Object.keys(parsed.dailyPreferences).length > 0
+                        ? parsed.dailyPreferences
+                        : metadata.dailyPreferences;
+                const accountMemo = metadata.shoppingMemo ?? '';
+                const deviceMemo = metadata.shoppingMemo === null ? localStorage.getItem(getShoppingMemoKey(uid)) : null;
+                const unsentMemo = parseUnsentMemo(localStorage.getItem(getUnsentMemoKey(uid)))
+                    ?? { memo: deviceMemo ?? accountMemo, before: accountMemo };
+                const isUnsent = unsentMemo.sent !== undefined || unsentMemo.memo !== unsentMemo.before;
+                const joinedMemo: UnsentMemo = {
+                    memo: joinMemo(unsentMemo.before, unsentMemo.memo, accountMemo, unsentMemo.sent),
+                    before: accountMemo,
+                    // The account itself shows what arrived, its copy on this device does not.
+                    ...(metadataSource !== 'server' && { sent: addSent(unsentMemo).sent }),
+                };
+                const shownMemo = isUnsent ? addSent(joinedMemo) : { memo: accountMemo, before: accountMemo };
+                if (metadataSource === 'server' && isUnsent) {
+                    void saveMemoToAccount(uid, joinedMemo).then((saved) => {
+                        if (saved !== null) setMemo(afterMemoSave(shownMemo, saved));
+                    });
+                }
+
+                if (!localTreatmentMeta && resolvedTreatmentMeta) {
+                    localStorage.setItem(getTreatmentMetaKey(uid), JSON.stringify(resolvedTreatmentMeta));
+                }
+                if (
+                    JSON.stringify(parsed.medications) !== JSON.stringify(resolvedMedications) ||
+                    JSON.stringify(parsed.medicationSchedules) !== JSON.stringify(resolvedMedicationSchedules) ||
+                    Object.keys(serverLogs).length > 0 ||
+                    Object.keys(metadata.dailyPreferences).length > 0
+                ) {
+                    localStorage.setItem(
+                        getStoreKey(uid),
+                        JSON.stringify({
+                            ...parsed,
+                            medications: resolvedMedications,
+                            medicationSchedules: resolvedMedicationSchedules,
+                            logs: mergedLogs,
+                            dailyPreferences: resolvedDailyPreferences,
+                        } satisfies DietStore)
+                    );
+                }
+                setDailyPreferences(resolvedDailyPreferences);
+                setMedications(resolvedMedications);
+                setMedicationSchedules(resolvedMedicationSchedules);
+                setLogs(mergedLogs);
+                setMemo(shownMemo);
+            } catch (loadError) {
+                console.error('장보기 정보 불러오기 실패', loadError);
+                setLoadFailed(true);
+            } finally {
                 setLoading(false);
-                return;
             }
-
-            const uid = user.id;
-            setUserId(uid);
-            const metadata = readIamfineMetadata(user.user_metadata);
-            setFoodPersonalization(readFoodPersonalization(user.user_metadata));
-            const localTreatmentMeta = parseTreatmentMeta(localStorage.getItem(getTreatmentMetaKey(uid)));
-            const resolvedTreatmentMeta = metadata.treatmentMeta ?? localTreatmentMeta;
-            setTreatmentMeta(resolvedTreatmentMeta);
-            setAdditionalConditions(metadata.additionalConditions);
-
-            const [{ data: profileData }, { data: stageData }] = await Promise.all([
-                supabase
-                    .from('profiles')
-                    .select('user_id, birth_year, sex, height_cm, weight_kg, ethnicity')
-                    .eq('user_id', uid)
-                    .maybeSingle(),
-                supabase
-                    .from('treatment_stages')
-                    .select('id, stage_type, stage_label, stage_order, status, created_at')
-                    .eq('user_id', uid)
-                    .order('stage_order', { ascending: true })
-                    .order('created_at', { ascending: true }),
-            ]);
-
-            const rows = (stageData ?? []) as TreatmentStageRow[];
-            const activeStage = rows.find((row) => row.status === 'active') ?? rows[0];
-            setActiveStage(activeStage ?? null);
-            if (activeStage) {
-                setStageType(activeStage.stage_type);
-            } else {
-                setStageType('other');
-            }
-            setProfile((profileData as ProfileRow | null) ?? null);
-
-            const parsed = parseDietStore(localStorage.getItem(getStoreKey(uid)));
-            let serverLogs: Record<string, DayLog> = {};
-            const { data: serverLogRows, error: serverLogsError } = await supabase
-                .from(DIET_DAILY_LOGS_TABLE)
-                .select('date_key, log_payload')
-                .eq('user_id', uid)
-                .order('date_key', { ascending: true });
-            if (serverLogsError) {
-                if (!isDietLogTableMissingError(serverLogsError)) {
-                    console.error('서버 기록 조회 실패', serverLogsError);
-                }
-            } else {
-                serverLogs = parseServerDietLogs(serverLogRows as unknown);
-            }
-            const mergedLogs = {
-                ...metadata.dailyLogs,
-                ...parsed.logs,
-                ...serverLogs,
-            };
-            const cabinetSaved = hasMedicationCabinet(user.user_metadata);
-            const resolvedMedications = cabinetSaved || metadata.medications.length > 0 ? metadata.medications : parsed.medications;
-            const resolvedMedicationSchedules =
-                cabinetSaved || metadata.medicationSchedules.length > 0 ? metadata.medicationSchedules : parsed.medicationSchedules;
-            const resolvedDailyPreferences =
-                Object.keys(metadata.dailyPreferences).length > 0
-                    ? metadata.dailyPreferences
-                    : parsed.dailyPreferences;
-            const resolvedMemo = metadata.shoppingMemo.trim() || (localStorage.getItem(getShoppingMemoKey(uid)) ?? '');
-            const syncPatch: Partial<{
-                shoppingMemo: string;
-                dailyPreferences: Record<string, PreferenceType[]>;
-            }> = {};
-            if (!metadata.shoppingMemo.trim() && resolvedMemo.trim()) {
-                syncPatch.shoppingMemo = resolvedMemo;
-            }
-            if (Object.keys(metadata.dailyPreferences).length === 0 && Object.keys(parsed.dailyPreferences).length > 0) {
-                syncPatch.dailyPreferences = parsed.dailyPreferences;
-            }
-            if (Object.keys(syncPatch).length > 0) {
-                const updatedMetadata = buildUpdatedUserMetadata(user.user_metadata, syncPatch);
-                const { error: updateError } = await supabase.auth.updateUser({
-                    data: updatedMetadata,
-                });
-                if (updateError) {
-                    console.error('장보기 메타데이터 동기화 실패', updateError);
-                }
-            }
-
-            if (!localTreatmentMeta && resolvedTreatmentMeta) {
-                localStorage.setItem(getTreatmentMetaKey(uid), JSON.stringify(resolvedTreatmentMeta));
-            }
-            if (
-                JSON.stringify(parsed.medications) !== JSON.stringify(resolvedMedications) ||
-                JSON.stringify(parsed.medicationSchedules) !== JSON.stringify(resolvedMedicationSchedules) ||
-                Object.keys(serverLogs).length > 0 ||
-                Object.keys(metadata.dailyPreferences).length > 0
-            ) {
-                localStorage.setItem(
-                    getStoreKey(uid),
-                    JSON.stringify({
-                        ...parsed,
-                        medications: resolvedMedications,
-                        medicationSchedules: resolvedMedicationSchedules,
-                        logs: mergedLogs,
-                        dailyPreferences: resolvedDailyPreferences,
-                    } satisfies DietStore)
-                );
-            }
-            setDailyPreferences(resolvedDailyPreferences);
-            setMedications(resolvedMedications);
-            setMedicationSchedules(resolvedMedicationSchedules);
-            setLogs(mergedLogs);
-            setMemo(resolvedMemo);
-            setLoading(false);
         };
 
         const timer = window.setTimeout(() => {
@@ -1249,10 +1254,9 @@ export default function ShoppingPage() {
             const byDatePreferences = dailyPreferences[dateKey];
             const adaptivePreferences = recommendAdaptivePreferencesByRecentLogs(logs, dateKey);
             const targetPreferences = mergePreferences(adaptivePreferences, byDatePreferences ?? []);
-            const yesterdayLog = logs[offsetDateKey(dateKey, -1)];
             const lowAppetiteRisk = foodPersonalization.symptoms.length > 0
                 || targetPreferences.includes('appetite_boost')
-                || (yesterdayLog ? eatenTrackItems(yesterdayLog).length <= 2 : false);
+                || recordsLowIntake(logs[offsetDateKey(dateKey, -1)]);
             const appliedPreferences = lowAppetiteRisk
                 ? targetPreferences.filter((preference) => preference !== 'weight_loss')
                 : targetPreferences;
@@ -1298,31 +1302,6 @@ export default function ShoppingPage() {
 
     const endDateKey = dateKeys[dateKeys.length - 1] ?? startDateKey;
 
-    const syncShoppingMemoToMetadata = async (nextMemo: string) => {
-        if (!(hasSupabaseEnv && supabase && userId)) {
-            return true;
-        }
-
-        const { user, error: userError } = await getAuthSessionUser();
-        if (userError || !user) {
-            console.error('장보기 메모 서버 저장 실패(사용자 세션)', userError);
-            return false;
-        }
-
-        const updatedMetadata = buildUpdatedUserMetadata(user.user_metadata, {
-            shoppingMemo: nextMemo,
-        });
-        const { error: updateError } = await supabase.auth.updateUser({
-            data: updatedMetadata,
-        });
-        if (updateError) {
-            console.error('장보기 메모 서버 저장 실패', updateError);
-            return false;
-        }
-
-        return true;
-    };
-
     const saveMemo = async () => {
         if (memoSaving) {
             return;
@@ -1330,7 +1309,8 @@ export default function ShoppingPage() {
 
         setMemoSaving(true);
         const key = getShoppingMemoKey(userId);
-        const value = memo.trim();
+        const value = memo.memo.trim();
+        const request = { ...memo, memo: value };
         let savedLocally = true;
 
         if (value.length === 0) {
@@ -1340,18 +1320,19 @@ export default function ShoppingPage() {
                 console.error('장보기 메모 로컬 저장 실패', storageError);
                 savedLocally = false;
             }
-            setMemo('');
-            const synced = await syncShoppingMemoToMetadata('');
+            setMemo(request);
+            const saved = userId ? await saveMemoToAccount(userId, request) : '';
+            setMemo(afterMemoSave(request, saved));
             setMemoSaving(false);
             if (!savedLocally) {
                 setMemoSavedAt('메모 삭제 중 로컬 저장에 실패했어요. 브라우저 저장공간을 확인해 주세요.');
                 return;
             }
-            if (!synced) {
+            if (saved === null) {
                 setMemoSavedAt('메모는 비웠지만 계정 동기화에 실패했어요. 잠시 후 다시 저장해 주세요.');
                 return;
             }
-            setMemoSavedAt('메모를 비웠어요.');
+            setMemoSavedAt(saved ? '계정에 남아 있던 메모를 불러왔어요. 필요 없으면 한 번 더 비우고 저장해 주세요.' : '메모를 비웠어요.');
             return;
         }
 
@@ -1361,9 +1342,10 @@ export default function ShoppingPage() {
             console.error('장보기 메모 로컬 저장 실패', storageError);
             savedLocally = false;
         }
-        setMemo(value);
+        setMemo(request);
 
-        const synced = await syncShoppingMemoToMetadata(value);
+        const saved = userId ? await saveMemoToAccount(userId, request) : value;
+        setMemo(afterMemoSave(request, saved));
         setMemoSaving(false);
 
         if (!savedLocally) {
@@ -1373,7 +1355,7 @@ export default function ShoppingPage() {
 
         const now = new Date();
         const timeText = `${now.getHours()}:${String(now.getMinutes()).padStart(2, '0')}`;
-        if (!synced) {
+        if (saved === null) {
             setMemoSavedAt(`${timeText} 기기 저장 완료 (계정 동기화 실패)`);
             return;
         }
@@ -1416,6 +1398,10 @@ export default function ShoppingPage() {
                 </section>
             </main>
         );
+    }
+
+    if (loadFailed) {
+        return <LoadFailed title="장보기 목록을 불러오지 못했어요" />;
     }
 
     if (!userId) {
@@ -1466,8 +1452,9 @@ export default function ShoppingPage() {
                             type="date"
                             aria-label="시작 날짜"
                             enterKeyHint="next"
-                            value={startDateKey}
-                            onChange={(event) => setStartDateKey(event.target.value)}
+                            value={pickedStart ?? todayKey}
+                            onChange={(event) => setPickedStart(event.target.value)}
+                            onBlur={() => setPickedStart((picked) => (picked && PLAN_DATE_PATTERN.test(picked) ? picked : null))}
                             className="mt-1 block w-full rounded-lg border border-gray-300 bg-white px-3 py-2 text-sm text-gray-900 outline-none focus:border-gray-500 dark:border-gray-700 dark:bg-gray-950 dark:text-gray-100"
                         />
                     </label>
@@ -1608,8 +1595,12 @@ export default function ShoppingPage() {
                     aria-label="장보기 메모"
                     enterKeyHint="done"
                     maxLength={1200}
-                    value={memo}
-                    onChange={(event) => setMemo(event.target.value)}
+                    value={memo.memo}
+                    onChange={(event) => {
+                        const text = event.target.value;
+                        setMemo((current) => ({ ...current, memo: text }));
+                        setMemoSavedAt('');
+                    }}
                     placeholder="예: 채소는 2~3일치만 먼저 사기, 생선은 냉동으로 구입"
                     className="mt-3 min-h-28 w-full rounded-lg border border-gray-300 bg-white px-3 py-2 text-sm text-gray-900 outline-none focus:border-gray-500 dark:border-gray-700 dark:bg-gray-950 dark:text-gray-100"
                 />
