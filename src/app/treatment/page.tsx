@@ -1,8 +1,14 @@
 'use client';
 
 import Link from 'next/link';
-import { FormEvent, useCallback, useEffect, useMemo, useState } from 'react';
-import { getAuthSessionUser, hasSupabaseEnv, supabase } from '@/lib/supabaseClient';
+import { FormEvent, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import LoadFailed from '@/components/LoadFailed';
+import { patchAccountMetadata, readAccount, readAccountScope } from '@/lib/accountMetadata';
+import { isSignedOut } from '@/lib/authErrors';
+import { changedFields } from '@/lib/changedFields';
+import { ignoreRepeatedTap } from '@/lib/repeatedTap';
+import { findLoginProblem, hasSupabaseEnv, retryLoad, supabase } from '@/lib/supabaseClient';
+import { changeActiveStage, forgetReleased, isAnswerLost, settleActiveStage, STAGE_GONE } from '@/lib/treatmentStages';
 
 type StageType =
     | 'diagnosis'
@@ -84,25 +90,16 @@ const STATUS_LABELS: Record<StageStatus, string> = {
 const DISCLAIMER_TEXT =
     '이 서비스는 참고용 식단/기록 도구이며, 치료·약물 관련 결정은 의료진과 상의하세요.';
 const TREATMENT_META_PREFIX = 'treatment-meta-v1';
-const USER_METADATA_NAMESPACE = 'iamfine';
 
 const ORDER_INVALID_MESSAGE = '순서는 1 이상의 숫자로 입력해 주세요.';
 const ORDER_DUPLICATE_MESSAGE = '이미 같은 순서의 단계가 있어요. 다른 숫자를 입력해 주세요.';
+const STAGES_CHANGED_MESSAGE = '단계 목록이 바뀌어 새로 불러왔어요. 확인하고 다시 눌러 주세요.';
 const EMPTY_NAME_MESSAGE = '단계 이름을 입력해 주세요.';
 const LOGIN_REQUIRED_MESSAGE = '로그인이 필요해요.';
 const ENV_REQUIRED_MESSAGE = '서비스에 연결하지 못했어요. 잠시 후 다시 이용해 주세요.';
 const PERMISSION_MESSAGE = '권한이 없어요. 다시 로그인해 주세요.';
 const MOVE_FAILED_MESSAGE = '이동에 실패했어요. 잠시 후 다시 시도해 주세요.';
 const MOVE_LIMIT_MESSAGE = '더 이동할 단계가 없어요.';
-
-const EMPTY_DRAFT: StageDraft = {
-    stage_label: '',
-    stage_order: '1',
-    status: 'planned',
-    started_at: '',
-    ended_at: '',
-    notes: '',
-};
 
 function toDraft(stage: TreatmentStageRow): StageDraft {
     return {
@@ -112,6 +109,17 @@ function toDraft(stage: TreatmentStageRow): StageDraft {
         started_at: stage.started_at ?? '',
         ended_at: stage.ended_at ?? '',
         notes: stage.notes ?? '',
+    };
+}
+
+function toColumns(draft: StageDraft) {
+    return {
+        stage_label: draft.stage_label.trim() || null,
+        stage_order: Number(draft.stage_order),
+        status: draft.status,
+        started_at: draft.started_at || null,
+        ended_at: draft.ended_at || null,
+        notes: draft.notes.trim() || null,
     };
 }
 
@@ -169,60 +177,24 @@ function parseTreatmentMetaFromUnknown(raw: unknown): TreatmentMeta | null {
     };
 }
 
-function readIamfineMetadata(raw: unknown) {
-    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
-        return {
-            root: {} as Record<string, unknown>,
-            treatmentMeta: null as TreatmentMeta | null,
-        };
-    }
-
-    const root = raw as Record<string, unknown>;
-    const namespaced = root[USER_METADATA_NAMESPACE];
-    if (!namespaced || typeof namespaced !== 'object' || Array.isArray(namespaced)) {
-        return {
-            root,
-            treatmentMeta: null as TreatmentMeta | null,
-        };
-    }
-
-    const scoped = namespaced as Record<string, unknown>;
-    return {
-        root,
-        treatmentMeta: parseTreatmentMetaFromUnknown(scoped.treatmentMeta),
-    };
-}
-
-function buildUpdatedUserMetadata(raw: unknown, treatmentMeta: TreatmentMeta) {
-    const { root } = readIamfineMetadata(raw);
-    const existingNamespacedRaw = root[USER_METADATA_NAMESPACE];
-    const existingNamespaced =
-        existingNamespacedRaw && typeof existingNamespacedRaw === 'object' && !Array.isArray(existingNamespacedRaw)
-            ? (existingNamespacedRaw as Record<string, unknown>)
-            : {};
-
-    return {
-        ...root,
-        [USER_METADATA_NAMESPACE]: {
-            ...existingNamespaced,
-            treatmentMeta,
-        },
-    };
-}
-
 export default function TreatmentPage() {
     const [loading, setLoading] = useState(true);
     const [user, setUser] = useState<{ id: string } | null>(null);
     const [stages, setStages] = useState<TreatmentStageRow[]>([]);
-    const [drafts, setDrafts] = useState<Record<string, StageDraft>>({});
+    // Only the fields being edited, so reloading the list keeps unsaved text in the other stages.
+    const [edits, setEdits] = useState<Record<string, Partial<StageDraft>>>({});
+    const [loadFailed, setLoadFailed] = useState(false);
 
     const [addStageType, setAddStageType] = useState<StageType>('diagnosis');
     const [addStageLabel, setAddStageLabel] = useState('');
-    const [addStageOrder, setAddStageOrder] = useState('');
+    // null follows the next free order until the person types their own.
+    const [addStageOrder, setAddStageOrder] = useState<string | null>(null);
     const [addStatus, setAddStatus] = useState<StageStatus>('planned');
 
     const [message, setMessage] = useState('');
-    const [error, setError] = useState('');
+    const [errorState, setErrorState] = useState({ text: '' });
+    const error = errorState.text;
+    const setError = useCallback((text: string) => setErrorState({ text }), []);
     const [adding, setAdding] = useState(false);
     const [savingId, setSavingId] = useState<string | null>(null);
     const [deletingId, setDeletingId] = useState<string | null>(null);
@@ -232,6 +204,15 @@ export default function TreatmentPage() {
     const [cancerType, setCancerType] = useState('');
     const [cancerStage, setCancerStage] = useState('');
     const [metaUpdatedAt, setMetaUpdatedAt] = useState('');
+    const addedAtRef = useRef(0);
+    /** Per stage, the fields that were sent without a confirmed answer. */
+    const sentFieldsRef = useRef<Record<string, Set<string>>>({});
+    const errorRef = useRef<HTMLElement>(null);
+
+    // The buttons are far below this message, where a failure would go unnoticed.
+    useEffect(() => {
+        if (errorState.text) errorRef.current?.scrollIntoView({ block: 'center' });
+    }, [errorState]);
 
     const maxOrder = useMemo(
         () => stages.reduce((max, stage) => Math.max(max, Number(stage.stage_order ?? 0)), 0),
@@ -249,12 +230,11 @@ export default function TreatmentPage() {
 
     const loadStages = useCallback(async (uid: string) => {
         if (!supabase) {
-            setStages([]);
-            setDrafts({});
             setError(ENV_REQUIRED_MESSAGE);
-            return false;
+            return null;
         }
 
+        await settleActiveStage(supabase, uid);
         const { data, error: loadError } = await supabase
             .from('treatment_stages')
             .select(
@@ -266,65 +246,66 @@ export default function TreatmentPage() {
 
         if (loadError) {
             console.error('단계 목록 조회 실패', loadError);
-            setStages([]);
-            setDrafts({});
             setError('단계 목록을 불러오지 못했습니다. 잠시 후 다시 시도해 주세요.');
-            return false;
+            return null;
         }
 
         const rows = (data ?? []) as TreatmentStageRow[];
         setStages(rows);
-        setDrafts(Object.fromEntries(rows.map((row) => [row.id, toDraft(row)])));
         setExpandedById((prev) =>
             Object.fromEntries(rows.map((row) => [row.id, prev[row.id] ?? false]))
         );
-        return true;
-    }, []);
+        return rows;
+    }, [setError]);
 
     const loadUserAndStages = useCallback(async () => {
         setLoading(true);
+        setLoadFailed(false);
         setError('');
         setMessage('');
 
         if (!hasSupabaseEnv || !supabase) {
             setUser(null);
             setStages([]);
-            setDrafts({});
             setError(ENV_REQUIRED_MESSAGE);
             setLoading(false);
             return;
         }
 
-        const { user: authUser, error: authError } = await getAuthSessionUser();
+        try {
+            const { user: authUser, error: authError, metadataSource } = await readAccount();
 
-        if (authError || !authUser) {
-            setUser(null);
-            setStages([]);
-            setDrafts({});
-            setLoading(false);
-            return;
-        }
-
-        setUser({ id: authUser.id });
-        await loadStages(authUser.id);
-
-        const metadata = readIamfineMetadata(authUser.user_metadata);
-        const localMeta = parseTreatmentMeta(localStorage.getItem(getTreatmentMetaKey(authUser.id)));
-        const meta = metadata.treatmentMeta ?? localMeta;
-        if (!metadata.treatmentMeta && localMeta) {
-            const updatedMetadata = buildUpdatedUserMetadata(authUser.user_metadata, localMeta);
-            const { error: syncError } = await supabase.auth.updateUser({
-                data: updatedMetadata,
-            });
-            if (syncError) {
-                console.error('치료 정보 메타데이터 동기화 실패', syncError);
+            if (authError || !authUser) {
+                setUser(null);
+                setStages([]);
+                setLoadFailed(!isSignedOut(authError));
+                return;
             }
+
+            setUser({ id: authUser.id });
+            const stagesLoaded = await loadStages(authUser.id);
+            // Editing has to start from what the account holds now, not from an older session copy.
+            if (metadataSource !== 'server' || !stagesLoaded) {
+                setLoadFailed(true);
+                return;
+            }
+
+            const accountMeta = parseTreatmentMetaFromUnknown(readAccountScope(authUser.user_metadata).treatmentMeta);
+            const localMeta = parseTreatmentMeta(localStorage.getItem(getTreatmentMetaKey(authUser.id)));
+            const meta = accountMeta ?? localMeta;
+            if (!accountMeta && localMeta) {
+                void patchAccountMetadata(authUser.id, (scoped) => scoped.treatmentMeta ? {} : { treatmentMeta: localMeta });
+            }
+            setCancerType(meta?.cancerType ?? '');
+            setCancerStage(meta?.cancerStage ?? '');
+            setMetaUpdatedAt(meta?.updatedAt ?? '');
+        } catch (loadError) {
+            console.error('치료 정보 불러오기 실패', loadError);
+            setLoadFailed(true);
+        } finally {
+            setLoading(false);
         }
-        setCancerType(meta?.cancerType ?? '');
-        setCancerStage(meta?.cancerStage ?? '');
-        setMetaUpdatedAt(meta?.updatedAt ?? '');
-        setLoading(false);
-    }, [loadStages]);
+    }, [loadStages, setError]);
 
     useEffect(() => {
         const timer = window.setTimeout(() => {
@@ -334,29 +315,18 @@ export default function TreatmentPage() {
         return () => window.clearTimeout(timer);
     }, [loadUserAndStages]);
 
-    useEffect(() => {
-        const current = addStageOrder.trim();
-        if (current === '' || Number(current) === 0) {
-            const timer = window.setTimeout(() => {
-                setAddStageOrder(String(nextOrder));
-            }, 0);
-
-            return () => window.clearTimeout(timer);
-        }
-
-        return undefined;
-    }, [addStageOrder, nextOrder]);
-
     const duplicateOrderMessage = `${ORDER_DUPLICATE_MESSAGE} 추천 순서: ${nextOrder}`;
 
+    const isLoginMissing = async () => {
+        const problem = await findLoginProblem();
+        if (problem) setError(problem);
+        return problem !== null;
+    };
+
     const updateDraft = (stageId: string, patch: Partial<StageDraft>) => {
-        setDrafts((prev) => ({
-            ...prev,
-            [stageId]: {
-                ...(prev[stageId] ?? EMPTY_DRAFT),
-                ...patch,
-            },
-        }));
+        const stage = stages.find((item) => item.id === stageId);
+        // A field put back to what the list shows is no edit any more: it follows the list again.
+        if (stage) setEdits((prev) => ({ ...prev, [stageId]: changedFields({ ...prev[stageId], ...patch }, toDraft(stage)) }));
     };
 
     const toggleDetails = (stageId: string) => {
@@ -422,10 +392,26 @@ export default function TreatmentPage() {
         }
 
         setMovingId(stageId);
+        if (await isLoginMissing()) return setMovingId(null);
+        // Also true when only the answer got lost, because the change may have arrived.
         let tempApplied = false;
+        let targetApplied = false;
 
         const failMove = async (logMessage: string, moveError: { message?: string; code?: string }) => {
             console.error(logMessage, moveError);
+
+            if (targetApplied) {
+                // The other stage now holds the original order, so it has to go back first.
+                const { error: targetRollbackError } = await client
+                    .from('treatment_stages')
+                    .update({ stage_order: targetOrder })
+                    .eq('id', targetStage.id)
+                    .eq('user_id', user.id);
+
+                if (targetRollbackError) {
+                    console.error('대상 순서 롤백 실패', targetRollbackError);
+                }
+            }
 
             if (tempApplied) {
                 const { error: rollbackError } = await client
@@ -439,8 +425,11 @@ export default function TreatmentPage() {
                 }
             }
 
-            await loadStages(user.id);
-            setError(MOVE_FAILED_MESSAGE);
+            const rows = await loadStages(user.id);
+            const orderOf = (id: string) => Number(rows?.find((stage) => stage.id === id)?.stage_order);
+            // When only the last answer got lost, the stages are where they were asked to go and cannot be put back.
+            if (orderOf(currentStage.id) === targetOrder && orderOf(targetStage.id) === currentOrder) setMessage('순서를 변경했어요.');
+            else setError(MOVE_FAILED_MESSAGE);
             setMovingId(null);
         };
 
@@ -451,6 +440,7 @@ export default function TreatmentPage() {
             .eq('user_id', user.id);
 
         if (tempError) {
+            tempApplied = isAnswerLost(tempError);
             await failMove('순서 변경 실패(임시 순서 적용)', tempError);
             return;
         }
@@ -463,9 +453,11 @@ export default function TreatmentPage() {
             .eq('user_id', user.id);
 
         if (targetError) {
+            targetApplied = isAnswerLost(targetError);
             await failMove('순서 변경 실패(대상 순서 적용)', targetError);
             return;
         }
+        targetApplied = true;
 
         const { error: currentError } = await client
             .from('treatment_stages')
@@ -485,6 +477,8 @@ export default function TreatmentPage() {
 
     const handleAddStage = async (event: FormEvent<HTMLFormElement>) => {
         event.preventDefault();
+        // The second tap of a double tap finds the form already emptied.
+        if (!addStageLabel && Date.now() - addedAtRef.current < 1000) return;
         setMessage('');
         setError('');
 
@@ -503,7 +497,7 @@ export default function TreatmentPage() {
             return;
         }
 
-        const parsedOrder = Number(addStageOrder);
+        const parsedOrder = Number(addStageOrder?.trim() || nextOrder);
         if (!Number.isInteger(parsedOrder) || parsedOrder < 1) {
             setError(ORDER_INVALID_MESSAGE);
             return;
@@ -516,41 +510,32 @@ export default function TreatmentPage() {
         }
 
         setAdding(true);
+        if (await isLoginMissing()) return setAdding(false);
 
-        if (addStatus === 'active') {
-            const { error: clearActiveError } = await supabase
-                .from('treatment_stages')
-                .update({ status: 'planned' })
-                .eq('user_id', user.id)
-                .eq('status', 'active');
-
-            if (clearActiveError) {
-                console.error('진행중 단계 초기화 실패', clearActiveError);
-                setError(
-                    isPermissionError(clearActiveError.message, clearActiveError.code)
-                        ? PERMISSION_MESSAGE
-                        : '진행중 단계 상태를 바꾸지 못했어요. 잠시 후 다시 시도해 주세요.'
-                );
-                setAdding(false);
-                return;
-            }
-        }
-
-        const { error: insertError } = await supabase.from('treatment_stages').insert({
+        const client = supabase;
+        const insertStage = () => client.from('treatment_stages').insert({
             user_id: user.id,
             stage_type: addStageType,
             stage_label: addStageLabel.trim(),
             stage_order: parsedOrder,
             status: addStatus,
         });
+        const { error: insertError } = addStatus === 'active'
+            ? await changeActiveStage(client, user.id, insertStage)
+            : await insertStage();
 
-        if (insertError) {
-            console.error('단계 추가 실패', insertError);
+        if (insertError) console.error('단계 추가 실패', insertError);
 
-            if (isOrderUniqueError(insertError.message, insertError.code)) {
-                setError(duplicateOrderMessage);
-            } else if (isPermissionError(insertError.message, insertError.code)) {
+        // When only the answer got lost, the list already holds this stage and it must not be added again.
+        const rows = await loadStages(user.id);
+        const isAdded = !insertError || rows?.some((stage) =>
+            Number(stage.stage_order) === parsedOrder && stage.stage_type === addStageType && stage.stage_label === addStageLabel.trim() && stage.status === addStatus);
+
+        if (insertError && !isAdded) {
+            if (isPermissionError(insertError.message, insertError.code)) {
                 setError(PERMISSION_MESSAGE);
+            } else if (rows && isOrderUniqueError(insertError.message, insertError.code)) {
+                setError(STAGES_CHANGED_MESSAGE);
             } else if (addStatus === 'active') {
                 setError('진행중 단계 추가에 실패했어요. 잠시 후 다시 시도해 주세요.');
             } else {
@@ -560,9 +545,9 @@ export default function TreatmentPage() {
             return;
         }
 
-        await loadStages(user.id);
+        addedAtRef.current = Date.now();
         setAddStageLabel('');
-        setAddStageOrder('');
+        setAddStageOrder(null);
         setAddStatus('planned');
         setMessage('단계를 추가했습니다.');
         setAdding(false);
@@ -582,11 +567,13 @@ export default function TreatmentPage() {
             return;
         }
 
-        const draft = drafts[stageId];
-        if (!draft) {
+        const stage = stages.find((item) => item.id === stageId);
+        if (!stage) {
             setError('수정할 단계 정보를 찾을 수 없습니다.');
             return;
         }
+        const savedDraft = toDraft(stage);
+        const draft = { ...savedDraft, ...edits[stageId] };
 
         const parsedOrder = Number(draft.stage_order);
         if (!Number.isInteger(parsedOrder) || parsedOrder < 1) {
@@ -594,49 +581,39 @@ export default function TreatmentPage() {
             return;
         }
 
-        setSavingId(stageId);
-
-        if (draft.status === 'active') {
-            const { error: clearActiveError } = await supabase
-                .from('treatment_stages')
-                .update({ status: 'planned' })
-                .eq('user_id', user.id)
-                .eq('status', 'active');
-
-            if (clearActiveError) {
-                console.error('진행중 단계 초기화 실패', clearActiveError);
-                setError(
-                    isPermissionError(clearActiveError.message, clearActiveError.code)
-                        ? PERMISSION_MESSAGE
-                        : '진행중 단계 상태를 바꾸지 못했어요. 잠시 후 다시 시도해 주세요.'
-                );
-                setSavingId(null);
-                return;
-            }
+        if (stages.some((item) => item.id !== stageId && Number(item.stage_order) === parsedOrder)) {
+            setError(duplicateOrderMessage);
+            return;
         }
 
-        const payload = {
-            stage_label: draft.stage_label.trim() || null,
-            stage_order: parsedOrder,
-            status: draft.status,
-            started_at: draft.started_at || null,
-            ended_at: draft.ended_at || null,
-            notes: draft.notes.trim() || null,
-        };
+        setSavingId(stageId);
+        if (await isLoginMissing()) return setSavingId(null);
 
-        const { error: updateError } = await supabase
-            .from('treatment_stages')
-            .update(payload)
-            .eq('id', stageId)
-            .eq('user_id', user.id);
+        const payload = changedFields(toColumns(draft), toColumns(savedDraft), sentFieldsRef.current[stageId] ??= new Set());
+
+        const client = supabase;
+        const updateStage = async () => {
+            const { data, error: failure } = await client
+                .from('treatment_stages')
+                .update(payload)
+                .eq('id', stageId)
+                .eq('user_id', user.id)
+                .select('id');
+            return { error: failure ?? (data.length > 0 ? null : STAGE_GONE) };
+        };
+        const { error: updateError } = Object.keys(payload).length === 0 ? { error: null }
+            : payload.status === 'active' ? await changeActiveStage(client, user.id, updateStage, stageId)
+            : await updateStage();
 
         if (updateError) {
             console.error('단계 수정 실패', updateError);
-            if (isOrderUniqueError(updateError.message, updateError.code)) {
-                setError(duplicateOrderMessage);
+            if (updateError === STAGE_GONE) {
+                setError('다른 곳에서 지운 단계라 저장하지 못했어요. 필요하면 아래에서 새로 추가해 주세요.');
+            } else if (isOrderUniqueError(updateError.message, updateError.code)) {
+                if (await loadStages(user.id)) setError(STAGES_CHANGED_MESSAGE);
             } else if (isPermissionError(updateError.message, updateError.code)) {
                 setError(PERMISSION_MESSAGE);
-            } else if (draft.status === 'active') {
+            } else if (payload.status === 'active') {
                 setError('진행중 단계로 변경하지 못했어요. 잠시 후 다시 시도해 주세요.');
             } else {
                 setError('단계 수정에 실패했어요. 잠시 후 다시 시도해 주세요.');
@@ -645,7 +622,15 @@ export default function TreatmentPage() {
             return;
         }
 
+        delete sentFieldsRef.current[stageId];
+        if (payload.status) forgetReleased(user.id, stageId);
+        // What was saved stays on screen even when the list cannot be read again.
+        setStages((current) => current.map((item) => item.id === stageId ? { ...item, ...payload }
+            : payload.status === 'active' && item.status === 'active' ? { ...item, status: 'planned' } : item));
+        // What was typed while saving stays.
+        setEdits((prev) => ({ ...prev, [stageId]: changedFields(prev[stageId] ?? {}, draft) }));
         await loadStages(user.id);
+        setError('');
         setMessage('단계를 수정했습니다.');
         setSavingId(null);
     };
@@ -665,6 +650,7 @@ export default function TreatmentPage() {
         }
 
         setDeletingId(stageId);
+        if (await isLoginMissing()) return setDeletingId(null);
 
         const { error: deleteError } = await supabase
             .from('treatment_stages')
@@ -683,7 +669,11 @@ export default function TreatmentPage() {
             return;
         }
 
+        // It is gone even when the list cannot be read again.
+        setStages((current) => current.filter((stage) => stage.id !== stageId));
+        ignoreRepeatedTap();
         await loadStages(user.id);
+        setError('');
         setMessage('단계를 삭제했습니다.');
         setDeletingId(null);
     };
@@ -713,17 +703,12 @@ export default function TreatmentPage() {
             updatedAt: new Date().toISOString(),
         };
 
-        const { user: authUser, error: authError } = await getAuthSessionUser();
-        if (authError || !authUser) {
-            setError(LOGIN_REQUIRED_MESSAGE);
-            return;
-        }
-
-        const updatedMetadata = buildUpdatedUserMetadata(authUser.user_metadata, payload);
-        const { error: updateError } = await supabase.auth.updateUser({
-            data: updatedMetadata,
+        // This page does not show the 기수, so the one in the account stays as it is.
+        const saved = await patchAccountMetadata(user.id, (scoped) => {
+            payload.cancerStage = parseTreatmentMetaFromUnknown(scoped.treatmentMeta)?.cancerStage ?? payload.cancerStage;
+            return { treatmentMeta: payload };
         });
-        if (updateError) {
+        if (!saved) {
             setError('암 정보를 서버에 저장하지 못했어요. 잠시 후 다시 시도해 주세요.');
             return;
         }
@@ -763,6 +748,10 @@ export default function TreatmentPage() {
         );
     }
 
+    if (loadFailed) {
+        return <LoadFailed title="치료 정보를 불러오지 못했어요" onRetry={() => retryLoad(() => { void loadUserAndStages(); })} />;
+    }
+
     if (!user) {
         return (
             <main className="space-y-4">
@@ -796,6 +785,7 @@ export default function TreatmentPage() {
 
             {error && (
                 <section
+                    ref={errorRef}
                     role="alert"
                     className="rounded-xl border border-red-200 bg-red-50 p-4 text-red-700 shadow-sm dark:border-red-800 dark:bg-red-950/40 dark:text-red-200"
                 >
@@ -889,7 +879,7 @@ export default function TreatmentPage() {
                         {stages
                             .filter((stage) => stage.id === primaryStage?.id || showPastStages)
                             .map((stage) => {
-                            const draft = drafts[stage.id] ?? toDraft(stage);
+                            const draft = { ...toDraft(stage), ...edits[stage.id] };
                             const isSaving = savingId === stage.id;
                             const isDeleting = deletingId === stage.id;
                             const isMoving = movingId === stage.id;
@@ -901,9 +891,9 @@ export default function TreatmentPage() {
                             const disableAction = adding || isSaving || isDeleting || movingId !== null;
 
                             const statusBadgeClass =
-                                draft.status === 'active'
+                                stage.status === 'active'
                                     ? 'border-[var(--ui-primary)] bg-[var(--ui-primary)] text-[var(--ui-on-primary)]'
-                                    : draft.status === 'completed'
+                                    : stage.status === 'completed'
                                       ? 'border-[var(--ui-border)] bg-[var(--ui-accent-soft)] text-[var(--ui-accent)]'
                                       : 'border-gray-300 bg-gray-100 text-gray-700 dark:border-gray-700 dark:bg-gray-800 dark:text-gray-200';
 
@@ -933,7 +923,7 @@ export default function TreatmentPage() {
                                                 <span
                                                     className={`inline-flex rounded-full border px-2.5 py-1 text-xs font-semibold ${statusBadgeClass}`}
                                                 >
-                                                    {STATUS_LABELS[draft.status]}
+                                                    {STATUS_LABELS[stage.status]}
                                                 </span>
                                             </p>
                                         </div>
@@ -1159,7 +1149,7 @@ export default function TreatmentPage() {
                                 enterKeyHint="next"
                                 step={1}
                                 min={1}
-                                value={addStageOrder}
+                                value={addStageOrder ?? String(nextOrder)}
                                 onChange={(event) => setAddStageOrder(event.target.value)}
                                 disabled={adding}
                             />

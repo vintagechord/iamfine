@@ -4,7 +4,8 @@ import Link from 'next/link';
 import { ChevronRight } from 'lucide-react';
 import { FormEvent, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import HealthConcerns from '@/components/HealthConcerns';
-import { patchAccountMetadata } from '@/lib/accountMetadata';
+import LoadFailed from '@/components/LoadFailed';
+import { patchAccountMetadata, readAccount, readAccountScope } from '@/lib/accountMetadata';
 import {
     matchConditionByName,
     parseAdditionalConditionsFromUnknown,
@@ -13,14 +14,20 @@ import {
     type ConditionCatalogItem,
 } from '@/lib/additionalConditions';
 import { otherConditions, setHealthConcern, type HealthConcernKey } from '@/lib/healthConcerns';
-import { getAuthSessionUser, hasSupabaseEnv, supabase } from '@/lib/supabaseClient';
+import { isSignedOut } from '@/lib/authErrors';
+import { changedFields } from '@/lib/changedFields';
+import { ignoreRepeatedTap } from '@/lib/repeatedTap';
+import { findLoginProblem, hasSupabaseEnv, supabase } from '@/lib/supabaseClient';
+import { changeActiveStage, settleActiveStage } from '@/lib/treatmentStages';
 import {
     AVOIDED_INGREDIENT_OPTIONS,
     EATING_SYMPTOM_OPTIONS,
     PERSONALIZATION_GUIDANCE_URL,
     describeFoodPersonalization,
+    foodChoices,
     parseFoodPersonalization,
     readFoodPersonalization,
+    withFoodChoices,
     type FoodPersonalization,
 } from '@/lib/personalization';
 
@@ -80,8 +87,10 @@ type DiseaseSearchApiResponse = {
 };
 
 const TREATMENT_META_PREFIX = 'treatment-meta-v1';
-const USER_METADATA_NAMESPACE = 'iamfine';
 const EMPTY_STAGE_LABEL = '미입력';
+const PROFILE_COLUMNS = 'user_id, nickname, birth_year, sex, height_cm, weight_kg, ethnicity';
+/** What the form shows for someone who has no profile yet. */
+const EMPTY_PROFILE: ProfileRow = { user_id: '', nickname: '', birth_year: null, sex: 'unknown', height_cm: null, weight_kg: null, ethnicity: null };
 const PROFILE_TABS: Array<{ key: ProfileTab; label: string }> = [
     { key: 'concerns', label: '건강 상태' },
     { key: 'food', label: '식사 맞춤' },
@@ -206,49 +215,15 @@ function parseTreatmentMetaFromUnknown(raw: unknown): TreatmentMeta | null {
 }
 
 function readIamfineMetadata(raw: unknown) {
-    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
-        return {
-            root: {} as Record<string, unknown>,
-            treatmentMeta: null as TreatmentMeta | null,
-            additionalConditions: [] as AdditionalCondition[],
-        };
-    }
-
-    const root = raw as Record<string, unknown>;
-    const namespaced = root[USER_METADATA_NAMESPACE];
-    const scoped =
-        namespaced && typeof namespaced === 'object' && !Array.isArray(namespaced)
-            ? (namespaced as Record<string, unknown>)
-            : ({} as Record<string, unknown>);
-
+    const scoped = readAccountScope(raw);
     return {
-        root,
         treatmentMeta: parseTreatmentMetaFromUnknown(scoped.treatmentMeta),
         additionalConditions: parseAdditionalConditionsFromUnknown(scoped.additionalConditions),
     };
 }
 
-function buildUpdatedUserMetadata(
-    raw: unknown,
-    patch: Partial<{
-        treatmentMeta: TreatmentMeta;
-        foodPersonalization: FoodPersonalization;
-    }>
-) {
-    const { root } = readIamfineMetadata(raw);
-    const existingNamespacedRaw = root[USER_METADATA_NAMESPACE];
-    const existingNamespaced =
-        existingNamespacedRaw && typeof existingNamespacedRaw === 'object' && !Array.isArray(existingNamespacedRaw)
-            ? (existingNamespacedRaw as Record<string, unknown>)
-            : {};
-
-    return {
-        ...root,
-        [USER_METADATA_NAMESPACE]: {
-            ...existingNamespaced,
-            ...patch,
-        },
-    };
+function toStageText(cancerStage = '') {
+    return cancerStage === EMPTY_STAGE_LABEL ? '' : cancerStage;
 }
 
 function toFriendlyError(code?: string, message?: string) {
@@ -267,6 +242,7 @@ function toFriendlyError(code?: string, message?: string) {
 
 export default function ProfilePage() {
     const [loading, setLoading] = useState(true);
+    const [loadFailed, setLoadFailed] = useState(false);
     const [userId, setUserId] = useState<string | null>(null);
     const [activeTab, setActiveTab] = useState<ProfileTab>(() =>
         typeof window !== 'undefined' && window.location.hash === '#food-personalization' ? 'food' : 'concerns'
@@ -288,12 +264,14 @@ export default function ProfilePage() {
     const [treatmentStages, setTreatmentStages] = useState<TreatmentStageRow[]>([]);
     const [addStageType, setAddStageType] = useState<StageType>('diagnosis');
     const [addStageLabel, setAddStageLabel] = useState('');
-    const [addStageOrder, setAddStageOrder] = useState('');
+    // null follows the next free order until the person types their own.
+    const [addStageOrder, setAddStageOrder] = useState<string | null>(null);
     const [addStageStatus, setAddStageStatus] = useState<StageStatus>('planned');
     const [additionalConditions, setAdditionalConditions] = useState<AdditionalCondition[]>([]);
     const [additionalConditionDraft, setAdditionalConditionDraft] = useState('');
     const [remoteConditionSuggestions, setRemoteConditionSuggestions] = useState<ConditionCatalogItem[]>([]);
     const [loadingConditionSuggestions, setLoadingConditionSuggestions] = useState(false);
+    const [conditionSearchFailed, setConditionSearchFailed] = useState(false);
     const [isConditionComposing, setIsConditionComposing] = useState(false);
     const [feedback, setFeedback] = useState<Feedback>(null);
 
@@ -303,6 +281,19 @@ export default function ProfilePage() {
     const [savingConditionCount, setSavingConditionCount] = useState(0);
     const [conditionsSaved, setConditionsSaved] = useState(false);
     const confirmedConditionsRef = useRef<AdditionalCondition[]>([]);
+    const removedConditionsRef = useRef<AdditionalCondition[]>([]);
+    const [savedTreatment, setSavedTreatment] = useState<TreatmentMeta | null>(null);
+    /** Fields that were sent without a confirmed answer. */
+    const sentHealthRef = useRef(new Set<string>());
+    const sentTreatmentRef = useRef(new Set<string>());
+    const sentFoodRef = useRef(new Set<string>());
+    const stageAddedAtRef = useRef(0);
+    const feedbackRef = useRef<HTMLElement>(null);
+
+    // The buttons are far below this message, where a failure would go unnoticed.
+    useEffect(() => {
+        if (feedback?.type === 'error') feedbackRef.current?.scrollIntoView({ block: 'center' });
+    }, [feedback]);
     const pendingConditionSavesRef = useRef(0);
     const [addingTreatmentStage, setAddingTreatmentStage] = useState(false);
     const [deletingTreatmentStageId, setDeletingTreatmentStageId] = useState<string | null>(null);
@@ -349,7 +340,8 @@ export default function ProfilePage() {
         [additionalConditionDraft]
     );
     const conditionSuggestions = useMemo(() => {
-        const merged = [...remoteConditionSuggestions, ...localConditionSuggestions];
+        // Plain everyday names first: the official list has many longer names around the same word.
+        const merged = [...localConditionSuggestions, ...remoteConditionSuggestions];
         const deduped: ConditionCatalogItem[] = [];
         const used = new Set<string>();
 
@@ -364,9 +356,15 @@ export default function ProfilePage() {
 
         return deduped.slice(0, 24);
     }, [remoteConditionSuggestions, localConditionSuggestions]);
+    const conditionSearchNote = loadingConditionSuggestions
+        ? '찾고 있어요…'
+        : conditionSearchFailed
+            ? '지금은 병 이름을 더 찾지 못해요. 잠시 뒤 다시 적어 주세요.'
+            : conditionSuggestions.length === 0 ? '찾는 병이 없어요. 다른 이름으로 적어 보세요.' : '';
 
     useEffect(() => {
         const query = additionalConditionDraft.trim();
+        setConditionSearchFailed(false);
         if (!query) {
             setRemoteConditionSuggestions([]);
             setLoadingConditionSuggestions(false);
@@ -374,14 +372,15 @@ export default function ProfilePage() {
         }
 
         const controller = new AbortController();
+        setLoadingConditionSuggestions(true);
         const timer = window.setTimeout(async () => {
             try {
-                setLoadingConditionSuggestions(true);
                 const response = await fetch(`/api/diseases/search?q=${encodeURIComponent(query)}`, {
                     signal: controller.signal,
                 });
                 if (!response.ok) {
                     setRemoteConditionSuggestions([]);
+                    setConditionSearchFailed(true);
                     return;
                 }
 
@@ -396,6 +395,7 @@ export default function ProfilePage() {
                 }
                 console.error('질병 검색 API 호출 실패', error);
                 setRemoteConditionSuggestions([]);
+                setConditionSearchFailed(true);
             } finally {
                 if (!controller.signal.aborted) {
                     setLoadingConditionSuggestions(false);
@@ -410,11 +410,9 @@ export default function ProfilePage() {
     }, [additionalConditionDraft]);
 
     const loadTreatmentStages = useCallback(async (uid: string) => {
-        if (!supabase) {
-            setTreatmentStages([]);
-            return [] as TreatmentStageRow[];
-        }
+        if (!supabase) return null;
 
+        await settleActiveStage(supabase, uid);
         const { data, error: stageError } = await supabase
             .from('treatment_stages')
             .select(
@@ -425,12 +423,11 @@ export default function ProfilePage() {
             .order('created_at', { ascending: true });
 
         if (stageError) {
-            setTreatmentStages([]);
             setFeedback({
                 type: 'error',
                 text: '치료 단계 정보를 불러오지 못했어요. 잠시 후 다시 시도해 주세요.',
             });
-            return [] as TreatmentStageRow[];
+            return null;
         }
 
         const rows = (data as TreatmentStageRow[] | null) ?? [];
@@ -450,64 +447,48 @@ export default function ProfilePage() {
                 return;
             }
 
-            const { user: authUser, error: authError } = await getAuthSessionUser();
-            if (authError || !authUser) {
-                setUserId(null);
-                setProfile(null);
-                setLoading(false);
-                return;
-            }
+            try {
+                const { user: authUser, error: authError, metadataSource } = await readAccount();
+                if (authError || !authUser) {
+                    setUserId(null);
+                    setProfile(null);
+                    setLoadFailed(!isSignedOut(authError));
+                    return;
+                }
 
-            const uid = authUser.id;
-            setUserId(uid);
+                const uid = authUser.id;
+                setUserId(uid);
 
-            const metadata = readIamfineMetadata(authUser.user_metadata);
-            const foodSettings = readFoodPersonalization(authUser.user_metadata);
-            setFoodPersonalization(foodSettings);
-            setSavedFoodPersonalization(foodSettings);
-            const localTreatmentMeta = parseTreatmentMeta(localStorage.getItem(getTreatmentMetaKey(uid)));
-            const treatmentMeta = metadata.treatmentMeta ?? localTreatmentMeta;
-            setCancerType(treatmentMeta?.cancerType ?? '');
-            setCancerStage(treatmentMeta?.cancerStage === EMPTY_STAGE_LABEL ? '' : (treatmentMeta?.cancerStage ?? ''));
-            setAdditionalConditions(metadata.additionalConditions);
-            confirmedConditionsRef.current = metadata.additionalConditions;
-            const syncPatch: Partial<{ treatmentMeta: TreatmentMeta }> = {};
-            if (!metadata.treatmentMeta && localTreatmentMeta) {
-                syncPatch.treatmentMeta = localTreatmentMeta;
-            }
-            if (Object.keys(syncPatch).length > 0) {
-                const updatedMetadata = buildUpdatedUserMetadata(authUser.user_metadata, syncPatch);
-                await supabase.auth.updateUser({
-                    data: updatedMetadata,
-                });
-            }
+                const { data: prof, error: profError } = await supabase
+                    .from('profiles')
+                    .select(PROFILE_COLUMNS)
+                    .eq('user_id', uid)
+                    .maybeSingle();
+                const stagesLoaded = await loadTreatmentStages(uid);
+                // Saving a form that opened empty or old would erase what is stored, so do not show it.
+                if (metadataSource !== 'server' || profError || !stagesLoaded) {
+                    setLoadFailed(true);
+                    return;
+                }
 
-            if (!localTreatmentMeta && metadata.treatmentMeta) {
-                localStorage.setItem(getTreatmentMetaKey(uid), JSON.stringify(metadata.treatmentMeta));
-            }
-            const { data: prof, error: profError } = await supabase
-                .from('profiles')
-                .select('user_id, nickname, birth_year, sex, height_cm, weight_kg, ethnicity')
-                .eq('user_id', uid)
-                .maybeSingle();
+                const metadata = readIamfineMetadata(authUser.user_metadata);
+                const foodSettings = readFoodPersonalization(authUser.user_metadata);
+                setFoodPersonalization(foodSettings);
+                setSavedFoodPersonalization(foodSettings);
+                const localTreatmentMeta = parseTreatmentMeta(localStorage.getItem(getTreatmentMetaKey(uid)));
+                const treatmentMeta = metadata.treatmentMeta ?? localTreatmentMeta;
+                setSavedTreatment(treatmentMeta);
+                setCancerType(treatmentMeta?.cancerType ?? '');
+                setCancerStage(toStageText(treatmentMeta?.cancerStage));
+                setAdditionalConditions(metadata.additionalConditions);
+                confirmedConditionsRef.current = metadata.additionalConditions;
+                if (!metadata.treatmentMeta && localTreatmentMeta) {
+                    void patchAccountMetadata(uid, (scoped) => scoped.treatmentMeta ? {} : { treatmentMeta: localTreatmentMeta });
+                }
+                if (!localTreatmentMeta && metadata.treatmentMeta) {
+                    localStorage.setItem(getTreatmentMetaKey(uid), JSON.stringify(metadata.treatmentMeta));
+                }
 
-            const loadedStages = await loadTreatmentStages(uid);
-            const initialNextOrder =
-                Math.max(
-                    0,
-                    ...loadedStages.map((stage) =>
-                        Number.isInteger(stage.stage_order) ? stage.stage_order : Number(stage.stage_order) || 0
-                    )
-                ) + 1;
-            setAddStageOrder(String(initialNextOrder));
-
-            if (profError) {
-                setFeedback({
-                    type: 'error',
-                    text: toFriendlyError(profError.code, profError.message),
-                });
-                setProfile(null);
-            } else {
                 const nextProfile = (prof as ProfileRow | null) ?? null;
                 setProfile(nextProfile);
                 setNickname(nextProfile?.nickname ?? '');
@@ -516,19 +497,40 @@ export default function ProfilePage() {
                 setHeightCm(nextProfile?.height_cm ? String(nextProfile.height_cm) : '');
                 setWeightKg(nextProfile?.weight_kg ? String(nextProfile.weight_kg) : '');
                 setEthnicity(nextProfile?.ethnicity ?? '');
+            } catch (loadError) {
+                console.error('내 정보 불러오기 실패', loadError);
+                setLoadFailed(true);
+            } finally {
+                setLoading(false);
             }
-
-            setLoading(false);
         };
 
         void run();
     }, [loadTreatmentStages]);
 
-    useEffect(() => {
-        if (!addStageOrder.trim()) {
-            setAddStageOrder(String(nextTreatmentStageOrder));
+    const isLoginMissing = async () => {
+        const problem = await findLoginProblem();
+        if (problem) setFeedback({ type: 'error', text: problem });
+        return problem !== null;
+    };
+
+    /** An update that matches no row ends without an error, so a missing profile is created instead. */
+    const saveProfile = async (payload: Partial<Omit<ProfileRow, 'user_id'>>) => {
+        if (!supabase || !userId) return { saved: null, error: { code: undefined, message: undefined } };
+        const rows = supabase.from('profiles');
+        const update = async () => Object.keys(payload).length > 0
+            ? await rows.update(payload).eq('user_id', userId).select(PROFILE_COLUMNS)
+            : await rows.select(PROFILE_COLUMNS).eq('user_id', userId);
+        const isDone = ({ data, error }: Awaited<ReturnType<typeof update>>) => error !== null || data.length > 0;
+        let result = await update();
+        if (!isDone(result)) result = await rows.insert({ user_id: userId, sex: 'unknown', ...payload }).select(PROFILE_COLUMNS);
+        if (result.error?.code === '23505') {
+            // Not only a taken name is refused: a browser sends a request again when its connection drops, and then the profile is there.
+            const again = await update();
+            if (isDone(again)) result = again;
         }
-    }, [addStageOrder, nextTreatmentStageOrder]);
+        return { saved: result.error ? null : (result.data as ProfileRow[])[0] ?? null, error: result.error };
+    };
 
     const validateNickname = () => {
         if (!nickname.trim() || normalized.length < 2) {
@@ -583,6 +585,7 @@ export default function ProfilePage() {
             .from('profiles')
             .select('user_id')
             .eq('nickname', normalized)
+            .neq('user_id', userId)
             .limit(1);
 
         setChecking(false);
@@ -627,11 +630,13 @@ export default function ProfilePage() {
         }
 
         setSaving(true);
+        if (await isLoginMissing()) return setSaving(false);
 
         const { data: exists, error: existsError } = await supabase
             .from('profiles')
             .select('user_id')
             .eq('nickname', normalized)
+            .neq('user_id', userId)
             .limit(1);
 
         if (existsError) {
@@ -643,7 +648,7 @@ export default function ProfilePage() {
             return;
         }
 
-        const takenByOther = (exists ?? []).length > 0 && !(profile && normalized === profile.nickname);
+        const takenByOther = (exists ?? []).length > 0;
         if (takenByOther) {
             setSaving(false);
             setIsAvailable(false);
@@ -651,10 +656,7 @@ export default function ProfilePage() {
             return;
         }
 
-        const { error: updateError } = await supabase
-            .from('profiles')
-            .update({ nickname: normalized })
-            .eq('user_id', userId);
+        const { error: updateError } = await saveProfile({ nickname: normalized });
 
         setSaving(false);
 
@@ -663,7 +665,8 @@ export default function ProfilePage() {
             return;
         }
 
-        setProfile((prev) => (prev ? { ...prev, nickname: normalized } : prev));
+        // The other fields still show what this form was opened with, so only the name moves on.
+        setProfile((current) => ({ ...current ?? EMPTY_PROFILE, nickname: normalized }));
         setIsAvailable(true);
         setFeedback({ type: 'success', text: '저장했어요.' });
     };
@@ -701,16 +704,16 @@ export default function ProfilePage() {
         }
 
         setSaving(true);
+        if (await isLoginMissing()) return setSaving(false);
 
-        const payload = {
+        const entered = {
             birth_year: parsedBirthYear,
             sex,
             height_cm: parsedHeightCm,
             weight_kg: parsedWeightKg,
             ethnicity: ethnicity.trim() || null,
         };
-
-        const { error: updateError } = await supabase.from('profiles').update(payload).eq('user_id', userId);
+        const { saved, error: updateError } = await saveProfile(changedFields(entered, profile ?? EMPTY_PROFILE, sentHealthRef.current));
 
         setSaving(false);
 
@@ -719,15 +722,17 @@ export default function ProfilePage() {
             return;
         }
 
-        setProfile((prev) =>
-            prev
-                ? {
-                      ...prev,
-                      ...payload,
-                  }
-                : prev
-        );
-
+        sentHealthRef.current.clear();
+        if (saved) {
+            setProfile(saved);
+            // Show what is stored now, except where typing went on while saving.
+            const refresh = (submitted: string, value: string | number | null) => (current: string) => current === submitted ? String(value ?? '') : current;
+            setBirthYear(refresh(birthYear, saved.birth_year));
+            setSex((current) => current === sex ? saved.sex ?? 'unknown' : current);
+            setHeightCm(refresh(heightCm, saved.height_cm));
+            setWeightKg(refresh(weightKg, saved.weight_kg));
+            setEthnicity(refresh(ethnicity, saved.ethnicity));
+        }
         setFeedback({ type: 'success', text: '기본 정보를 저장했어요.' });
     };
 
@@ -750,36 +755,26 @@ export default function ProfilePage() {
             return;
         }
 
-        const nextCancerStage = cancerStage.trim() || EMPTY_STAGE_LABEL;
+        const entered = { cancerType: nextCancerType, cancerStage: cancerStage.trim() || EMPTY_STAGE_LABEL };
+        const shown = { cancerType: savedTreatment?.cancerType, cancerStage: savedTreatment?.cancerStage || EMPTY_STAGE_LABEL };
+        const changed = changedFields(entered, shown, sentTreatmentRef.current);
         setSavingTreatmentInfo(true);
 
         try {
-            const treatmentPayload: TreatmentMeta = {
-                cancerType: nextCancerType,
-                cancerStage: nextCancerStage,
-                updatedAt: new Date().toISOString(),
-            };
-
-            const { user: authUser, error: authError } = await getAuthSessionUser();
-            if (authError || !authUser) {
-                setFeedback({ type: 'error', text: '로그인이 만료되었어요. 다시 로그인해 주세요.' });
-                return;
-            }
-
-            const updatedMetadata = buildUpdatedUserMetadata(authUser.user_metadata, {
-                treatmentMeta: treatmentPayload,
-            });
-            const { error: updateError } = await supabase.auth.updateUser({
-                data: updatedMetadata,
-            });
-            if (updateError) {
+            const saved = readIamfineMetadata(await patchAccountMetadata(userId, (scoped) => ({
+                treatmentMeta: { ...entered, ...parseTreatmentMetaFromUnknown(scoped.treatmentMeta), ...changed, updatedAt: new Date().toISOString() },
+            }))).treatmentMeta;
+            if (!saved) {
                 setFeedback({ type: 'error', text: '치료 정보를 서버에 저장하지 못했어요. 다시 시도해 주세요.' });
                 return;
             }
 
-            localStorage.setItem(getTreatmentMetaKey(userId), JSON.stringify(treatmentPayload));
-            setCancerType(nextCancerType);
-            setCancerStage(cancerStage.trim());
+            sentTreatmentRef.current.clear();
+            setSavedTreatment(saved);
+            localStorage.setItem(getTreatmentMetaKey(userId), JSON.stringify(saved));
+            // Text typed while saving stays in its box.
+            setCancerType((current) => current === cancerType ? saved.cancerType : current);
+            setCancerStage((current) => current === cancerStage ? toStageText(saved.cancerStage) : current);
             setFeedback({ type: 'success', text: '치료 정보를 저장했어요.' });
         } finally {
             setSavingTreatmentInfo(false);
@@ -788,6 +783,8 @@ export default function ProfilePage() {
 
     const addTreatmentStage = async (event: FormEvent<HTMLFormElement>) => {
         event.preventDefault();
+        // The second tap of a double tap finds the form already emptied.
+        if (!addStageLabel && Date.now() - stageAddedAtRef.current < 1000) return;
         setFeedback(null);
 
         if (!hasSupabaseEnv || !supabase) {
@@ -805,7 +802,7 @@ export default function ProfilePage() {
             return;
         }
 
-        const parsedOrder = Number(addStageOrder);
+        const parsedOrder = Number(addStageOrder?.trim() || nextTreatmentStageOrder);
         if (!Number.isInteger(parsedOrder) || parsedOrder < 1) {
             setFeedback({ type: 'error', text: '순서는 1 이상의 숫자로 입력해 주세요.' });
             return;
@@ -817,44 +814,43 @@ export default function ProfilePage() {
         }
 
         setAddingTreatmentStage(true);
+        if (await isLoginMissing()) return setAddingTreatmentStage(false);
 
-        if (addStageStatus === 'active') {
-            const { error: clearActiveError } = await supabase
-                .from('treatment_stages')
-                .update({ status: 'planned' })
-                .eq('user_id', userId)
-                .eq('status', 'active');
-
-            if (clearActiveError) {
-                setFeedback({ type: 'error', text: toFriendlyError(clearActiveError.code, clearActiveError.message) });
-                setAddingTreatmentStage(false);
-                return;
-            }
-        }
-
-        const { error: insertError } = await supabase.from('treatment_stages').insert({
+        const client = supabase;
+        const insertStage = () => client.from('treatment_stages').insert({
             user_id: userId,
             stage_type: addStageType,
             stage_label: addStageLabel.trim(),
             stage_order: parsedOrder,
             status: addStageStatus,
         });
+        const { error: insertError } = addStageStatus === 'active'
+            ? await changeActiveStage(client, userId, insertStage)
+            : await insertStage();
 
-        if (insertError) {
-            if (insertError.code === '23505' || insertError.message?.includes('treatment_stages_user_order_uniq')) {
-                setFeedback({ type: 'error', text: `이미 같은 순서가 있어요. 추천 순서: ${nextTreatmentStageOrder}` });
-            } else {
-                setFeedback({ type: 'error', text: toFriendlyError(insertError.code, insertError.message) });
-            }
+        // When only the answer got lost, the list already holds this stage and it must not be added again.
+        const listed = await loadTreatmentStages(userId);
+        const isAdded = !insertError || listed?.some((stage) =>
+            Number(stage.stage_order) === parsedOrder && stage.stage_type === addStageType && stage.stage_label === addStageLabel.trim() && stage.status === addStageStatus);
+
+        if (insertError && !isAdded) {
+            const isOrderTaken = insertError.code === '23505' || insertError.message?.includes('treatment_stages_user_order_uniq');
+            setFeedback({
+                type: 'error',
+                text: !isOrderTaken ? toFriendlyError(insertError.code, insertError.message)
+                    : listed ? '단계 목록이 바뀌어 새로 불러왔어요. 확인하고 다시 눌러 주세요.' : '이미 같은 순서의 단계가 있어요. 다른 숫자를 입력해 주세요.',
+            });
             setAddingTreatmentStage(false);
             return;
         }
 
-        await loadTreatmentStages(userId);
+        stageAddedAtRef.current = Date.now();
         setAddStageLabel('');
-        setAddStageOrder('');
+        setAddStageOrder(null);
         setAddStageStatus('planned');
-        setFeedback({ type: 'success', text: '치료 단계를 추가했어요.' });
+        setFeedback(listed
+            ? { type: 'success', text: '치료 단계를 추가했어요.' }
+            : { type: 'error', text: '치료 단계는 추가했지만 목록을 새로 불러오지 못했어요. 잠시 후 이 화면을 다시 열어 주세요.' });
         setAddingTreatmentStage(false);
     };
 
@@ -872,6 +868,7 @@ export default function ProfilePage() {
         }
 
         setDeletingTreatmentStageId(stageId);
+        if (await isLoginMissing()) return setDeletingTreatmentStageId(null);
 
         const { error: deleteError } = await supabase
             .from('treatment_stages')
@@ -885,6 +882,9 @@ export default function ProfilePage() {
             return;
         }
 
+        // It is gone even when the list cannot be read again.
+        setTreatmentStages((current) => current.filter((stage) => stage.id !== stageId));
+        ignoreRepeatedTap();
         await loadTreatmentStages(userId);
         setFeedback({ type: 'success', text: '치료 단계를 삭제했어요.' });
         setDeletingTreatmentStageId(null);
@@ -915,7 +915,11 @@ export default function ProfilePage() {
     };
 
     const toggleHealthConcern = (key: HealthConcernKey, selected: boolean) => {
-        void changeConditions((current) => setHealthConcern(current, key, selected));
+        const removedBefore = removedConditionsRef.current;
+        if (!selected) {
+            removedConditionsRef.current = [...additionalConditions, ...removedBefore.filter((old) => !additionalConditions.some((item) => item.id === old.id))];
+        }
+        void changeConditions((current) => setHealthConcern(current, key, selected, undefined, removedBefore));
     };
 
     const addAdditionalConditionByCatalog = (item: ConditionCatalogItem) => {
@@ -960,7 +964,9 @@ export default function ProfilePage() {
         if (!matched) {
             setFeedback({
                 type: 'error',
-                text: '똑같은 이름을 찾지 못했어요. 아래에서 골라 주세요.',
+                text: loadingConditionSuggestions || conditionSuggestions.length > 0
+                    ? '똑같은 이름을 찾지 못했어요. 아래에서 골라 주세요.'
+                    : conditionSearchNote,
             });
             return;
         }
@@ -977,24 +983,20 @@ export default function ProfilePage() {
         setSavingFoodPersonalization(true);
         setFeedback(null);
         try {
-            const { user: authUser, error: authError } = await getAuthSessionUser();
-            if (authError || !authUser || authUser.id !== userId) {
-                setFeedback({ type: 'error', text: '다시 로그인한 뒤 저장해 주세요.' });
-                return;
-            }
-            const next = { ...parseFoodPersonalization(foodPersonalization), updatedAt: new Date().toISOString() };
-            const { error } = await supabase.auth.updateUser({
-                data: buildUpdatedUserMetadata(authUser.user_metadata, { foodPersonalization: next }),
-            });
-            if (error) {
+            const changed = changedFields(foodChoices(foodPersonalization), foodChoices(savedFoodPersonalization), sentFoodRef.current);
+            const metadata = await patchAccountMetadata(userId, (scoped) => ({
+                foodPersonalization: { ...withFoodChoices(parseFoodPersonalization(scoped.foodPersonalization), changed), updatedAt: new Date().toISOString() },
+            }));
+            if (!metadata) {
+                // It may have arrived all the same, so keep the button usable even when the old choices are put back.
+                setSavedFoodPersonalization((current) => ({ ...current, updatedAt: '' }));
                 setFeedback({ type: 'error', text: '식사 맞춤을 저장하지 못했어요. 다시 시도해 주세요.' });
                 return;
             }
-            setFoodPersonalization(next);
-            setSavedFoodPersonalization(next);
+            sentFoodRef.current.clear();
+            setFoodPersonalization(readFoodPersonalization(metadata));
+            setSavedFoodPersonalization(readFoodPersonalization(metadata));
             setFeedback({ type: 'success', text: '저장했어요. 식단에서 맞춤 추천을 확인해 보세요.' });
-        } catch {
-            setFeedback({ type: 'error', text: '연결을 확인한 뒤 다시 저장해 주세요.' });
         } finally {
             setSavingFoodPersonalization(false);
         }
@@ -1035,6 +1037,10 @@ export default function ProfilePage() {
         );
     }
 
+    if (loadFailed) {
+        return <LoadFailed title="내 정보를 불러오지 못했어요" />;
+    }
+
     if (!userId) {
         return (
             <main className="profilePage mx-auto w-full max-w-3xl space-y-6">
@@ -1060,6 +1066,7 @@ export default function ProfilePage() {
 
             {feedback && (
                 <section
+                    ref={feedbackRef}
                     role={feedback.type === 'error' ? 'alert' : 'status'}
                     className={
                         feedback.type === 'error'
@@ -1331,7 +1338,7 @@ export default function ProfilePage() {
                         </div>
                         {additionalConditionDraft.trim() && (
                             <div className="mt-4 flex flex-wrap gap-2">
-                                {loadingConditionSuggestions && <p className="w-full text-base text-[var(--ui-muted)]" role="status">찾고 있어요…</p>}
+                                {conditionSearchNote && <p className="w-full text-base text-[var(--ui-muted)]" role="status">{conditionSearchNote}</p>}
                                 {conditionSuggestions.slice(0, 8).map((item) => (
                                     <button key={`${item.code}-${item.name}`} type="button" onClick={() => addAdditionalConditionByCatalog(item)} className="uiButton">
                                         {item.name}
@@ -1474,7 +1481,7 @@ export default function ProfilePage() {
                                     enterKeyHint="next"
                                     step={1}
                                     min={1}
-                                    value={addStageOrder}
+                                    value={addStageOrder ?? String(nextTreatmentStageOrder)}
                                     onChange={(event) => setAddStageOrder(event.target.value)}
                                     disabled={addingTreatmentStage}
                                     className="profileInput min-w-0 w-full rounded-xl border px-4 py-3 text-base mt-2"
