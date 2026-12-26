@@ -91,10 +91,12 @@ export function parseVerifiedRestaurantPlaces(html: string): RestaurantPlace[] {
         if (!placeId || places.has(placeId) || bars.has(placeId)) continue;
         // Only a named place link is a candidate; prose from search results is never a place name.
         // Its first part is the name; badges and the kind of place follow in parts of their own.
-        const parts = body.match(/^\s*<span\b[^>]*>([\s\S]*?)<\/span>([\s\S]*)$/i);
+        const parts = body.match(/^\s*(?:<div\b[^>]*>\s*)*<span\b[^>]*>([\s\S]*?)<\/span>([\s\S]*)$/i);
         const name = cleanText((parts?.[1] ?? body).replace(/<\/?mark\b[^>]*>/gi, '')).replace(/\s+(?:네이버페이|톡톡|쿠폰|예약|메뉴|리뷰|사진|길찾기|영업중|영업종료)(?:\s.*)?$/, '').trim();
         if (name.length < (parts ? 1 : 2) || name.length > 60 || /^(?:홈|메뉴|메뉴판|리뷰|방문자|블로그|사진|길찾기|예약(?:하기)?|전화|더보기|자세히\s*보기|네이버지도)(?:\s|$)/.test(name)) continue;
-        if (BAR_KIND.test(cleanText(parts?.[2] ?? ''))) { bars.add(placeId); continue; }
+        // A coupon has a line of its own and may name a drink the place gives away.
+        const kind = cleanText((parts?.[2] ?? '').replace(/<div\b[^>]*>[^<]*<\/div>/gi, ''));
+        if (BAR_KIND.test(kind)) { bars.add(placeId); continue; }
         places.set(placeId, { placeId, name, naverMapUrl: `https://map.naver.com/p/entry/place/${placeId}`, baseScore: Math.max(0, 200 - places.size) });
     }
     return [...places.values()];

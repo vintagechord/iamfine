@@ -61,6 +61,13 @@ test('badges and the kind of food in a place link are not part of the name', () 
     assert.deepEqual(places.map((place) => place.name), ['바른죽&비빔밥 서울역점', '두부마을', '숲']);
 });
 
+test('a newly opened place is read by its own name, and its coupon does not decide its kind', () => {
+    const card = (id: number, name: string, kind: string, coupon = '') => `<a href="https://map.naver.com/p/entry/place/${id}?entry=pll"><img src="a.jpg"></a>
+        <a href="https://map.naver.com/p/entry/place/${id}?entry=pll"><div><div><span>${name}</span></div></div>${coupon}<div><span>${kind}</span><span>서울 종로구 계동</span></div></a>`;
+    const html = card(1, '봄날빵집 계동점', '베이커리') + card(2, '봄날숯불구이', '육류,고기요리', '<div>예약하면 맥주 1병 쿠폰 외</div>') + card(3, '봄날골목', '이자카야', '<div>음료 쿠폰</div>');
+    assert.deepEqual(parseVerifiedRestaurantPlaces(html).map(({ name }) => name), ['봄날빵집 계동점', '봄날숯불구이']);
+});
+
 test('places listed as bars are not suggested for a meal', () => {
     const place = (id: number, name: string, kind: string) => `<a href="https://m.place.naver.com/restaurant/${id}"><span>${name}</span><span>${kind}</span></a>
         <a href="https://m.place.naver.com/restaurant/${id}"><span>영업 중</span><span>23:00에 영업 종료</span></a>`;
